@@ -9,6 +9,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.malnote.app.BuildConfig
 import com.malnote.app.audio.AndroidAudioSessionController
+import com.malnote.app.audio.TinyAsrEngine
 import com.malnote.app.data.AndroidPlaceResolver
 import com.malnote.app.data.AppUpdater
 import com.malnote.app.data.ReleaseInfo
@@ -24,6 +25,7 @@ import com.malnote.app.domain.PlaceSummary
 import com.malnote.app.domain.TimeOfDayBucket
 import com.malnote.app.domain.TimestampFormatter
 import com.malnote.app.domain.TranscriptSegment
+import com.malnote.app.domain.TranscriptSegmentBuilder
 import com.malnote.app.domain.VoiceNote
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -68,6 +70,10 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     val repository = SqliteNoteSearchRepository(appContext)
     val audioController = AndroidAudioSessionController(appContext)
     private val placeResolver = AndroidPlaceResolver(appContext) { repository.getPlaceAliasesSnapshot() }
+    private val asrEngine = TinyAsrEngine(appContext)
+
+    private val _transcribingNoteIds = MutableStateFlow<Set<Long>>(emptySet())
+    val transcribingNoteIds: StateFlow<Set<Long>> = _transcribingNoteIds.asStateFlow()
 
     private val _selectedTab = MutableStateFlow(MalNoteTab.NOTES)
     val selectedTab: StateFlow<MalNoteTab> = _selectedTab.asStateFlow()
@@ -248,7 +254,7 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
                 }
                 val titleFormatter = DateTimeFormatter.ofPattern("M월 d일 HH:mm 메모", Locale.KOREA)
                 val title = localDateTime.format(titleFormatter)
-                val placeholderText = "음성 녹음 (${TimestampFormatter.formatMs(durationMs)}) · T4에서 36MB 오프라인 자동 받아쓰기가 연결됩니다. 지금 바로 텍스트를 직접 메모할 수 있어요."
+                val placeholderText = "오프라인 AI가 받아쓰는 중… (${TimestampFormatter.formatMs(durationMs)})"
                 val savedId = repository.saveNote(
                     note = VoiceNote(
                         title = title,
@@ -270,10 +276,57 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
                         )
                     )
                 )
-                _toastMessage.value = "말노트 저장 완료 (${TimestampFormatter.formatMs(durationMs)})"
+                _toastMessage.value = "저장 완료 · 오프라인 AI 받아쓰기 시작"
                 _activeDetailNoteId.value = savedId
+                transcribeNoteInternal(savedId, audioPath, title, durationMs)
             }.onFailure { err ->
                 _toastMessage.value = err.message ?: "녹음 저장에 실패했어요."
+            }
+        }
+    }
+
+    fun retranscribeNote(note: VoiceNote) {
+        if (_transcribingNoteIds.value.contains(note.id)) return
+        _toastMessage.value = "오프라인 AI로 다시 받아쓰는 중…"
+        transcribeNoteInternal(note.id, note.audioPath, note.title, note.durationMs)
+    }
+
+    private fun transcribeNoteInternal(
+        noteId: Long,
+        audioPath: String,
+        fallbackTitle: String,
+        durationMs: Long
+    ) {
+        _transcribingNoteIds.value = _transcribingNoteIds.value + noteId
+        viewModelScope.launch {
+            try {
+                val segments = asrEngine.transcribeFile(audioPath)
+                if (segments.isEmpty()) {
+                    val emptyMsg = "음성이 감지되지 않았어요. 직접 텍스트를 입력하거나 다시 받아쓰기를 눌러주세요."
+                    repository.replaceSegments(
+                        noteId = noteId,
+                        segments = listOf(TranscriptSegment(startMs = 0L, endMs = durationMs.coerceAtLeast(1000L), text = emptyMsg))
+                    )
+                    _toastMessage.value = "음성이 감지되지 않았어요."
+                } else {
+                    val fullText = segments.joinToString(" ") { it.text }.trim()
+                    val autoTitle = if (fallbackTitle.endsWith(" 메모")) {
+                        TranscriptSegmentBuilder.deriveAutoTitle(fullText, fallbackTitle)
+                    } else {
+                        null
+                    }
+                    repository.replaceSegments(noteId, segments, newTitle = autoTitle)
+                    _toastMessage.value = "오프라인 받아쓰기 완료 (${segments.size}개 구간)"
+                }
+            } catch (t: Throwable) {
+                val errMsg = "받아쓰기 오류: ${t.message ?: "모델 초기화 실패"} (다시 받아쓰기를 눌러보세요)"
+                repository.replaceSegments(
+                    noteId = noteId,
+                    segments = listOf(TranscriptSegment(startMs = 0L, endMs = durationMs.coerceAtLeast(1000L), text = errMsg))
+                )
+                _toastMessage.value = "받아쓰기 실패: ${t.message ?: "다시 시도해 주세요"}"
+            } finally {
+                _transcribingNoteIds.value = _transcribingNoteIds.value - noteId
             }
         }
     }
@@ -465,5 +518,6 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     override fun onCleared() {
         super.onCleared()
         audioController.release()
+        asrEngine.release()
     }
 }

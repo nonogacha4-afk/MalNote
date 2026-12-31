@@ -140,6 +140,40 @@ class SqliteNoteSearchRepository(context: Context) : NoteSearchRepository {
             segmentsVersion.value += 1L
         }
 
+    suspend fun replaceSegments(
+        noteId: Long,
+        segments: List<TranscriptSegment>,
+        newTitle: String? = null
+    ) = withContext(Dispatchers.IO) {
+        val db = dbHelper.writableDatabase
+        val fullText = segments.map { it.text.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
+        db.beginTransaction()
+        try {
+            db.delete(MalNoteDatabaseHelper.TABLE_SEGMENTS, "note_id = ?", arrayOf(noteId.toString()))
+            for (seg in segments) {
+                val sv = ContentValues().apply {
+                    put("note_id", noteId)
+                    put("start_ms", seg.startMs.coerceAtLeast(0L))
+                    put("end_ms", seg.endMs.coerceAtLeast(seg.startMs))
+                    put("text", seg.text.trim())
+                }
+                db.insertOrThrow(MalNoteDatabaseHelper.TABLE_SEGMENTS, null, sv)
+            }
+            val noteCv = ContentValues().apply {
+                put("transcript_text", fullText)
+                if (!newTitle.isNullOrBlank()) {
+                    put("title", newTitle.trim())
+                }
+            }
+            db.update(MalNoteDatabaseHelper.TABLE_NOTES, noteCv, "id = ?", arrayOf(noteId.toString()))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        refreshCaches()
+        segmentsVersion.value += 1L
+    }
+
     suspend fun addSegment(noteId: Long, startMs: Long, endMs: Long, text: String) =
         withContext(Dispatchers.IO) {
             val db = dbHelper.writableDatabase

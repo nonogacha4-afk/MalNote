@@ -57,6 +57,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
@@ -106,6 +107,7 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
     val recordingPlace by vm.recordingPlace.collectAsStateWithLifecycle()
     val toastMessage by vm.toastMessage.collectAsStateWithLifecycle()
     val updateState by vm.updateState.collectAsStateWithLifecycle()
+    val transcribingNoteIds by vm.transcribingNoteIds.collectAsStateWithLifecycle()
 
     var isRecordSheetOpen by remember { mutableStateOf(false) }
     var isSettingsSheetOpen by remember { mutableStateOf(false) }
@@ -295,6 +297,7 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
                         datePreset = datePreset,
                         placeSummaries = placeSummaries,
                         audioState = audioState,
+                        transcribingNoteIds = transcribingNoteIds,
                         bottomPadding = navPadding.calculateBottomPadding(),
                         onQueryChange = vm::setSearchQuery,
                         onSelectDatePreset = vm::selectDatePreset,
@@ -344,6 +347,21 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
             }
         }
 
+        // Soft bottom fade gradient behind floating dock so scrolling cards dissolve smoothly
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(navPadding.calculateBottomPadding() + 112.dp)
+                .align(Alignment.BottomCenter)
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to Color.Transparent,
+                        0.45f to colors.canvas.copy(alpha = 0.72f),
+                        1.0f to colors.canvas
+                    )
+                )
+        )
+
         // Translucent Floating Dock
         MalNoteFloatingDock(
             selectedTab = selectedTab,
@@ -354,7 +372,7 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
             },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = navPadding.calculateBottomPadding() + 14.dp)
+                .padding(bottom = navPadding.calculateBottomPadding() + 16.dp)
         )
 
         // Subtle Apple capsule toast
@@ -444,12 +462,14 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
                     note = note,
                     segments = activeNoteSegments,
                     audioState = audioState,
+                    isTranscribing = transcribingNoteIds.contains(note.id),
                     playbackDurationMs = playbackDurationMs,
                     bottomInset = navPadding.calculateBottomPadding(),
                     onTogglePlay = { vm.togglePlayNote(note) },
                     onPlayAt = { ms -> vm.playNoteAt(note, ms) },
                     onSeekTo = vm::seekPlayback,
                     onSkipBy = vm::skipPlaybackBy,
+                    onRetranscribe = { vm.retranscribeNote(note) },
                     onSaveMeta = { title, place -> vm.updateNoteMeta(note.id, title, place) },
                     onUpdateSegment = vm::updateSegmentText,
                     onAddMemoSegment = { startMs, text -> vm.addMemoSegment(note.id, startMs, text) },

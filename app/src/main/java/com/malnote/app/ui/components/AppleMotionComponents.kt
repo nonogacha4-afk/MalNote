@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -38,6 +39,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -98,7 +101,7 @@ fun MalNoteFloatingDock(
     modifier: Modifier = Modifier
 ) {
     val colors = LocalMalNoteColors.current
-    val dockShape = RoundedCornerShape(30.dp)
+    val dockShape = RoundedCornerShape(34.dp)
 
     Row(
         modifier = modifier
@@ -107,16 +110,16 @@ fun MalNoteFloatingDock(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Translucent floating tab capsule
+        // Translucent floating tab capsule with symmetric top/bottom padding
         Surface(
             shape = dockShape,
             color = colors.surfaceElevated,
             border = BorderStroke(1.dp, colors.dockTopRim),
             modifier = Modifier
                 .weight(1f)
-                .height(62.dp)
+                .height(68.dp)
                 .shadow(
-                    elevation = 16.dp,
+                    elevation = 18.dp,
                     shape = dockShape,
                     ambientColor = Color.Black.copy(alpha = 0.12f),
                     spotColor = Color.Black.copy(alpha = 0.10f)
@@ -125,8 +128,8 @@ fun MalNoteFloatingDock(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 6.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
+                    .padding(horizontal = 7.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 DockTabItem(
@@ -153,12 +156,12 @@ fun MalNoteFloatingDock(
             }
         }
 
-        // Tactile 1-tap primary Record button
+        // Tactile 1-tap primary Record button with subtle inner specular rim
         ApplePressSurface(
             onClick = onRecordClick,
             pressedScale = 0.93f,
             modifier = Modifier
-                .size(62.dp)
+                .size(68.dp)
                 .shadow(
                     elevation = 18.dp,
                     shape = CircleShape,
@@ -168,12 +171,21 @@ fun MalNoteFloatingDock(
                 .clip(CircleShape)
                 .background(colors.accentRecord)
         ) {
-            Icon(
-                imageVector = Icons.Rounded.Mic,
-                contentDescription = "녹음 시작",
-                tint = Color.White,
-                modifier = Modifier.size(28.dp)
-            )
+            Surface(
+                shape = CircleShape,
+                color = Color.Transparent,
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.24f)),
+                modifier = Modifier.size(68.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.Mic,
+                        contentDescription = "녹음 시작",
+                        tint = Color.White,
+                        modifier = Modifier.size(30.dp)
+                    )
+                }
+            }
         }
     }
 }
@@ -202,26 +214,31 @@ private fun DockTabItem(
         onClick = onClick,
         pressedScale = 0.95f,
         modifier = modifier
-            .height(48.dp)
-            .clip(RoundedCornerShape(24.dp))
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(27.dp))
             .background(pillColor)
     ) {
         Column(
+            modifier = Modifier.fillMaxHeight(),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+            verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically)
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = label,
                 tint = tint,
-                modifier = Modifier.size(20.dp)
+                modifier = Modifier.size(21.dp)
             )
             Text(
                 text = label,
-                color = tint,
-                fontSize = 11.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                letterSpacing = 0.1.sp
+                style = TextStyle(
+                    color = tint,
+                    fontSize = 11.sp,
+                    lineHeight = 13.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    letterSpacing = 0.1.sp,
+                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                )
             )
         }
     }

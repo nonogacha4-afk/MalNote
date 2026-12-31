@@ -13,3 +13,5 @@
 *.keystore
 *.jks
 local.properties
+app/libs/*.aar
+app/src/main/assets/tinyasr-ko/*.onnx

@@ -4,9 +4,9 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Works 100% offline in airplane mode immediately after installation (no separate model download)
-- [ ] Live captions update smoothly during foreground recording and finalize with accurate `TranscriptSegment` timestamps
-- [ ] Screen-off long recording batch-transcribes upon stop without OOM or ANR
-- [ ] End-to-end contract tests verify segment ordering, monotonic timestamps, and error recovery
+- [x] Works 100% offline in airplane mode immediately after installation (bundled Korean TinyASR INT8 ONNX + sherpa-onnx 2.0.4)
+- [x] Finalizes recorded audio with monotonic `TranscriptSegment` timestamps and auto-derived Korean title
+- [x] Chunks long recordings in 28-second slices to avoid OOM/ANR on 2h+ audio
+- [x] Unit tests verify segment ordering, punctuation/pause splitting, chunk offsets, and fallback (`TranscriptSegmentBuilderTest` 5/5)

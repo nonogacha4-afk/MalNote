@@ -25,6 +25,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CalendarMonth
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -91,6 +93,7 @@ fun NotesTabContent(
     datePreset: DateRangePreset,
     placeSummaries: List<PlaceSummary>,
     audioState: AudioSessionState,
+    transcribingNoteIds: Set<Long> = emptySet(),
     bottomPadding: Dp,
     onQueryChange: (String) -> Unit,
     onSelectDatePreset: (DateRangePreset) -> Unit,
@@ -315,6 +318,7 @@ fun NotesTabContent(
                         note = note,
                         highlightQuery = filter.query,
                         isPlaying = audioState.activeNoteId == note.id && audioState.phase == AudioSessionPhase.PLAYING,
+                        isTranscribing = transcribingNoteIds.contains(note.id),
                         onTogglePlay = { onTogglePlayNote(note) },
                         onClick = { onOpenNote(note) }
                     )
@@ -329,6 +333,7 @@ fun VoiceNoteCard(
     note: VoiceNote,
     highlightQuery: String = "",
     isPlaying: Boolean,
+    isTranscribing: Boolean = false,
     onTogglePlay: () -> Unit,
     onClick: () -> Unit
 ) {
@@ -459,10 +464,29 @@ fun VoiceNoteCard(
                         }
                     }
 
-                    MiniWaveAccent(
-                        seed = abs(note.id.toInt()),
-                        color = if (isPlaying) colors.accentInteractive else colors.hairline
-                    )
+                    if (isTranscribing) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = colors.accentInteractive,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(
+                                text = "받아쓰는 중",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontSize = 11.sp,
+                                color = colors.accentInteractive
+                            )
+                        }
+                    } else {
+                        MiniWaveAccent(
+                            seed = abs(note.id.toInt()),
+                            color = if (isPlaying) colors.accentInteractive else colors.hairline
+                        )
+                    }
                 }
             }
         }
@@ -560,12 +584,14 @@ fun NoteDetailSheet(
     note: VoiceNote,
     segments: List<TranscriptSegment>,
     audioState: AudioSessionState,
+    isTranscribing: Boolean = false,
     playbackDurationMs: Long,
     bottomInset: Dp,
     onTogglePlay: () -> Unit,
     onPlayAt: (Long) -> Unit,
     onSeekTo: (Long) -> Unit,
     onSkipBy: (Long) -> Unit,
+    onRetranscribe: () -> Unit = {},
     onSaveMeta: (String, String) -> Unit,
     onUpdateSegment: (Long, String) -> Unit,
     onAddMemoSegment: (Long, String) -> Unit,
@@ -725,21 +751,48 @@ fun NoteDetailSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "타임스탬프 메모 (누르면 해당 구간 재생)",
+                    text = if (isTranscribing) "오프라인 AI 받아쓰는 중…" else "타임스탬프 메모",
                     style = MaterialTheme.typography.labelMedium,
-                    color = colors.inkSecondary
+                    color = if (isTranscribing) colors.accentInteractive else colors.inkSecondary
                 )
-                ApplePressSurface(onClick = { showAddMemoDialog = true }) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(colors.accentInteractiveSoft)
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                        horizontalArrangement = Arrangement.spacedBy(3.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Rounded.Add, null, tint = colors.accentInteractive, modifier = Modifier.size(14.dp))
-                        Text("구간 메모", style = MaterialTheme.typography.labelMedium, color = colors.accentInteractive)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ApplePressSurface(onClick = { if (!isTranscribing) onRetranscribe() }) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.surfaceSecondary)
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (isTranscribing) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 1.8.dp,
+                                    color = colors.accentInteractive,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                            } else {
+                                Icon(Icons.Rounded.AutoAwesome, null, tint = colors.accentInteractive, modifier = Modifier.size(13.dp))
+                            }
+                            Text(
+                                text = if (isTranscribing) "변환 중" else "AI 받아쓰기",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.inkPrimary
+                            )
+                        }
+                    }
+                    ApplePressSurface(onClick = { showAddMemoDialog = true }) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.accentInteractiveSoft)
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.Add, null, tint = colors.accentInteractive, modifier = Modifier.size(14.dp))
+                            Text("구간 메모", style = MaterialTheme.typography.labelMedium, color = colors.accentInteractive)
+                        }
                     }
                 }
             }
