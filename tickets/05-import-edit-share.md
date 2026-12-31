@@ -4,9 +4,9 @@
 
 **Blocked by:** 04
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Android file picker imports M4A/MP3/WAV recordings and runs batch `AsrEngine` transcription
-- [ ] Users can edit transcript segment text inline without losing timestamp jump playback
-- [ ] Search index (FTS5) updates immediately after editing a segment
-- [ ] Copy and Share export clean Korean text / Markdown with date, place, and time-of-day header
+- [x] Android file picker imports M4A/MP3/WAV recordings and runs batch `AsrEngine` transcription
+- [x] Users can edit transcript segment text inline without losing timestamp jump playback
+- [x] Search index updates immediately after editing a segment
+- [x] Copy and Share export clean Korean text / Markdown with date, place, and time-of-day header (`NoteExportFormatterTest` 6/6)

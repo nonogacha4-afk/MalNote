@@ -2,6 +2,7 @@ package com.malnote.app.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -32,6 +33,8 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -42,12 +45,16 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -112,6 +119,15 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
     var isRecordSheetOpen by remember { mutableStateOf(false) }
     var isSettingsSheetOpen by remember { mutableStateOf(false) }
     var pendingAliasName by remember { mutableStateOf<String?>(null) }
+    var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
+
+    val audioPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            pendingImportUri = uri
+        }
+    }
 
     fun hasMicPermission(): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
@@ -245,6 +261,28 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
                     }
 
                     ApplePressSurface(
+                        onClick = { audioPickerLauncher.launch(arrayOf("audio/*")) },
+                        pressedScale = 0.92f,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = colors.surface,
+                            border = BorderStroke(1.dp, colors.hairline.copy(alpha = 0.65f)),
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.UploadFile,
+                                    contentDescription = "음성 파일 불러오기",
+                                    tint = colors.inkPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    ApplePressSurface(
                         onClick = { isSettingsSheetOpen = true },
                         pressedScale = 0.92f,
                         modifier = Modifier.size(36.dp)
@@ -309,7 +347,8 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
                         onStartRecord = {
                             isRecordSheetOpen = true
                             if (!isAnyRecordingActive) requestPermissionsAndRecord()
-                        }
+                        },
+                        onImportFile = { audioPickerLauncher.launch(arrayOf("audio/*")) }
                     )
                     MalNoteTab.CALENDAR -> CalendarTabContent(
                         yearMonth = calendarMonth,
@@ -473,12 +512,66 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
                     onSaveMeta = { title, place -> vm.updateNoteMeta(note.id, title, place) },
                     onUpdateSegment = vm::updateSegmentText,
                     onAddMemoSegment = { startMs, text -> vm.addMemoSegment(note.id, startMs, text) },
-                    onCopy = { vm.copyNoteText(context, note) },
-                    onShare = { vm.shareNoteText(context, note) },
+                    onCopy = { vm.copyNoteText(context, note, activeNoteSegments) },
+                    onShare = { asMarkdown -> vm.shareNoteText(context, note, activeNoteSegments, asMarkdown) },
                     onDelete = { vm.deleteNote(note.id) },
                     onClose = vm::closeNoteDetail
                 )
             }
+        }
+
+        // Import place-tag dialog for external call recordings / audio files
+        pendingImportUri?.let { uri ->
+            var placeDraft by remember(uri) { mutableStateOf("통화녹음") }
+            val quickTags = remember(placeAliases) {
+                (listOf("통화녹음", "장소 미지정") + placeAliases.map { it.label }).distinct()
+            }
+            AlertDialog(
+                onDismissRequest = { pendingImportUri = null },
+                title = { Text("불러온 파일 장소 태그") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "파일명의 날짜·시각을 자동으로 인식해 정리합니다.",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.inkSecondary
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(quickTags) { tag ->
+                                ApplePressSurface(onClick = { placeDraft = tag }) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (placeDraft == tag) colors.accentInteractiveSoft else colors.surfaceSecondary
+                                    ) {
+                                        Text(
+                                            text = tag,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (placeDraft == tag) colors.accentInteractive else colors.inkPrimary,
+                                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = placeDraft,
+                            onValueChange = { placeDraft = it },
+                            label = { Text("장소 이름") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        vm.importAudioUri(uri, placeDraft)
+                        pendingImportUri = null
+                    }) { Text("불러오기 및 받아쓰기") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingImportUri = null }) { Text("취소") }
+                }
+            )
         }
 
         // Settings & In-App Update Sheet

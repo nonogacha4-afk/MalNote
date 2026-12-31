@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.sp
 import com.malnote.app.domain.AudioSessionPhase
 import com.malnote.app.domain.AudioSessionState
 import com.malnote.app.domain.NoteSearchFilter
+import com.malnote.app.domain.NoteSource
 import com.malnote.app.domain.PlaceSummary
 import com.malnote.app.domain.TimeOfDayBucket
 import com.malnote.app.domain.TimestampFormatter
@@ -102,7 +103,8 @@ fun NotesTabContent(
     onResetFilters: () -> Unit,
     onTogglePlayNote: (VoiceNote) -> Unit,
     onOpenNote: (VoiceNote) -> Unit,
-    onStartRecord: () -> Unit
+    onStartRecord: () -> Unit,
+    onImportFile: () -> Unit = {}
 ) {
     val colors = LocalMalNoteColors.current
     var expandedPicker by remember { mutableStateOf<String?>(null) }
@@ -305,7 +307,8 @@ fun NotesTabContent(
             EmptyNotesCard(
                 isFiltered = filter.hasActiveFilters,
                 onResetFilters = onResetFilters,
-                onStartRecord = onStartRecord
+                onStartRecord = onStartRecord,
+                onImportFile = onImportFile
             )
         } else {
             LazyColumn(
@@ -440,27 +443,46 @@ fun VoiceNoteCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = colors.canvas
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = colors.canvas
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.LocationOn,
-                                contentDescription = null,
-                                tint = colors.accentInteractive,
-                                modifier = Modifier.size(12.dp)
-                            )
-                            Text(
-                                text = note.placeLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontSize = 11.5.sp,
-                                color = colors.inkSecondary
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.LocationOn,
+                                    contentDescription = null,
+                                    tint = colors.accentInteractive,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = note.placeLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontSize = 11.5.sp,
+                                    color = colors.inkSecondary
+                                )
+                            }
+                        }
+                        if (note.source == NoteSource.IMPORTED) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = colors.accentInteractiveSoft
+                            ) {
+                                Text(
+                                    text = "불러옴",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontSize = 10.5.sp,
+                                    color = colors.accentInteractive,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                )
+                            }
                         }
                     }
 
@@ -518,7 +540,8 @@ private fun MiniWaveAccent(seed: Int, color: Color) {
 private fun EmptyNotesCard(
     isFiltered: Boolean,
     onResetFilters: () -> Unit,
-    onStartRecord: () -> Unit
+    onStartRecord: () -> Unit,
+    onImportFile: () -> Unit = {}
 ) {
     val colors = LocalMalNoteColors.current
     Surface(
@@ -561,19 +584,37 @@ private fun EmptyNotesCard(
                 color = colors.inkSecondary
             )
             Spacer(modifier = Modifier.height(2.dp))
-            ApplePressSurface(
-                onClick = if (isFiltered) onResetFilters else onStartRecord,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(if (isFiltered) colors.surfaceSecondary else colors.accentRecord)
-                    .padding(horizontal = 20.dp, vertical = 11.dp)
-            ) {
-                Text(
-                    text = if (isFiltered) "필터 초기화" else "지금 녹음 시작하기",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (isFiltered) colors.inkPrimary else Color.White,
-                    fontWeight = FontWeight.SemiBold
-                )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ApplePressSurface(
+                    onClick = if (isFiltered) onResetFilters else onStartRecord,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (isFiltered) colors.surfaceSecondary else colors.accentRecord)
+                        .padding(horizontal = 18.dp, vertical = 11.dp)
+                ) {
+                    Text(
+                        text = if (isFiltered) "필터 초기화" else "지금 녹음 시작하기",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (isFiltered) colors.inkPrimary else Color.White,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                if (!isFiltered) {
+                    ApplePressSurface(
+                        onClick = onImportFile,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.surfaceSecondary)
+                            .padding(horizontal = 16.dp, vertical = 11.dp)
+                    ) {
+                        Text(
+                            text = "파일 불러오기",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.inkPrimary,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
             }
         }
     }
@@ -596,7 +637,7 @@ fun NoteDetailSheet(
     onUpdateSegment: (Long, String) -> Unit,
     onAddMemoSegment: (Long, String) -> Unit,
     onCopy: () -> Unit,
-    onShare: () -> Unit,
+    onShare: (asMarkdown: Boolean) -> Unit,
     onDelete: () -> Unit,
     onClose: () -> Unit
 ) {
@@ -609,6 +650,7 @@ fun NoteDetailSheet(
     var showMetaDialog by remember { mutableStateOf(false) }
     var editingSegment by remember { mutableStateOf<TranscriptSegment?>(null) }
     var showAddMemoDialog by remember { mutableStateOf(false) }
+    var showShareDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
     val dateText = remember(note.createdAtMillis) {
@@ -848,7 +890,7 @@ fun NoteDetailSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 DetailBottomAction(Icons.Rounded.ContentCopy, "복사", onCopy, Modifier.weight(1f))
-                DetailBottomAction(Icons.Rounded.Share, "공유", onShare, Modifier.weight(1f))
+                DetailBottomAction(Icons.Rounded.Share, "공유", { showShareDialog = true }, Modifier.weight(1f))
                 DetailBottomAction(
                     icon = Icons.Rounded.DeleteOutline,
                     label = "삭제",
@@ -927,6 +969,46 @@ fun NoteDetailSheet(
                 }) { Text("추가") }
             },
             dismissButton = { TextButton(onClick = { showAddMemoDialog = false }) { Text("취소") } }
+        )
+    }
+
+    if (showShareDialog) {
+        AlertDialog(
+            onDismissRequest = { showShareDialog = false },
+            title = { Text("말노트 공유 형식") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    ApplePressSurface(
+                        onClick = {
+                            showShareDialog = false
+                            onShare(false)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.canvas)
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                    ) {
+                        Text("일반 텍스트로 공유", style = MaterialTheme.typography.bodyLarge, color = colors.inkPrimary)
+                    }
+                    ApplePressSurface(
+                        onClick = {
+                            showShareDialog = false
+                            onShare(true)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.accentInteractiveSoft)
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                    ) {
+                        Text("마크다운(.md)으로 공유", style = MaterialTheme.typography.bodyLarge, color = colors.accentInteractive, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showShareDialog = false }) { Text("닫기") }
+            }
         )
     }
 

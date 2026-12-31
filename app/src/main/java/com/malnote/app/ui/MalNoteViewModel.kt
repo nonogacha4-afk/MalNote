@@ -5,10 +5,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.malnote.app.BuildConfig
 import com.malnote.app.audio.AndroidAudioSessionController
+import com.malnote.app.audio.AudioImportHelper
 import com.malnote.app.audio.TinyAsrEngine
 import com.malnote.app.data.AndroidPlaceResolver
 import com.malnote.app.data.AppUpdater
@@ -18,6 +20,7 @@ import com.malnote.app.data.SqliteNoteSearchRepository
 import com.malnote.app.domain.AudioSessionState
 import com.malnote.app.domain.DownloadProgressSnapshot
 import com.malnote.app.domain.MalNoteTab
+import com.malnote.app.domain.NoteExportFormatter
 import com.malnote.app.domain.NoteSearchFilter
 import com.malnote.app.domain.NoteSource
 import com.malnote.app.domain.PlaceAlias
@@ -291,6 +294,44 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
         transcribeNoteInternal(note.id, note.audioPath, note.title, note.durationMs)
     }
 
+    fun importAudioUri(uri: Uri, placeLabel: String) {
+        viewModelScope.launch {
+            _toastMessage.value = "음성 파일 불러오는 중…"
+            val res = AudioImportHelper.importFromUri(appContext, uri)
+            res.onSuccess { imported ->
+                val dt = Instant.ofEpochMilli(imported.createdAtMillis).atZone(ZoneId.systemDefault())
+                val bucket = TimeOfDayBucket.fromHour(dt.hour)
+                val cleanPlace = placeLabel.trim().ifBlank { "장소 미지정" }
+                val placeholderText = "오프라인 AI가 불러온 파일을 받아쓰는 중…"
+                val savedId = repository.saveNote(
+                    note = VoiceNote(
+                        title = imported.displayTitle,
+                        createdAtMillis = imported.createdAtMillis,
+                        durationMs = imported.durationMs,
+                        timeOfDay = bucket,
+                        placeLabel = cleanPlace,
+                        audioPath = imported.localPath,
+                        transcriptText = placeholderText,
+                        source = NoteSource.IMPORTED
+                    ),
+                    segments = listOf(
+                        TranscriptSegment(
+                            startMs = 0L,
+                            endMs = imported.durationMs.coerceAtLeast(1000L),
+                            text = placeholderText
+                        )
+                    )
+                )
+                _selectedTab.value = MalNoteTab.NOTES
+                _activeDetailNoteId.value = savedId
+                _toastMessage.value = "불러오기 완료 · 오프라인 AI 받아쓰기 시작"
+                transcribeNoteInternal(savedId, imported.localPath, imported.displayTitle, imported.durationMs)
+            }.onFailure { err ->
+                _toastMessage.value = "파일 불러오기 실패: ${err.message ?: "지원하지 않는 형식"}"
+            }
+        }
+    }
+
     private fun transcribeNoteInternal(
         noteId: Long,
         audioPath: String,
@@ -427,32 +468,32 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun copyNoteText(context: Context, note: VoiceNote) {
-        val formatted = buildExportText(note)
+    fun copyNoteText(context: Context, note: VoiceNote, segments: List<TranscriptSegment>) {
+        val formatted = NoteExportFormatter.formatPlainText(note, segments)
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText(note.title, formatted))
         _toastMessage.value = "클립보드에 복사했어요."
     }
 
-    fun shareNoteText(context: Context, note: VoiceNote) {
+    fun shareNoteText(
+        context: Context,
+        note: VoiceNote,
+        segments: List<TranscriptSegment>,
+        asMarkdown: Boolean
+    ) {
+        val body = if (asMarkdown) {
+            NoteExportFormatter.formatMarkdown(note, segments)
+        } else {
+            NoteExportFormatter.formatPlainText(note, segments)
+        }
         val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, note.title)
-            putExtra(Intent.EXTRA_TEXT, buildExportText(note))
+            type = if (asMarkdown) "text/markdown" else "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, if (asMarkdown) "${note.title}.md" else note.title)
+            putExtra(Intent.EXTRA_TEXT, body)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(Intent.createChooser(intent, "말노트 공유하기").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-    }
-
-    private fun buildExportText(note: VoiceNote): String {
-        val dt = Instant.ofEpochMilli(note.createdAtMillis).atZone(ZoneId.systemDefault())
-            .format(DateTimeFormatter.ofPattern("yyyy년 M월 d일 HH:mm", Locale.KOREA))
-        return buildString {
-            appendLine(note.title)
-            appendLine("$dt · ${note.timeOfDay.label} · ${note.placeLabel} · ${TimestampFormatter.formatMs(note.durationMs)}")
-            appendLine()
-            append(note.transcriptText)
-        }
+        val chooserTitle = if (asMarkdown) "마크다운(.md)으로 공유" else "일반 텍스트로 공유"
+        context.startActivity(Intent.createChooser(intent, chooserTitle).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
     fun checkForUpdate(manual: Boolean) {
