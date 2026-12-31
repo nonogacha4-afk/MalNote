@@ -1,5 +1,6 @@
 package com.malnote.app.ui.theme
 
+import android.provider.Settings
 import androidx.compose.animation.core.SpringSpec
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -9,11 +10,14 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import com.malnote.app.domain.ThemePreference
 
 data class MalNoteColors(
     val canvas: Color,
@@ -61,6 +65,7 @@ private val DarkMalNoteColors = MalNoteColors(
 )
 
 val LocalMalNoteColors = staticCompositionLocalOf { LightMalNoteColors }
+val LocalReducedMotion = staticCompositionLocalOf { false }
 
 /**
  * Apple-aligned spring defaults:
@@ -102,9 +107,24 @@ private val MalNoteTypography = Typography(
 
 @Composable
 fun MalNoteTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    themePreference: ThemePreference = ThemePreference.SYSTEM,
     content: @Composable () -> Unit
 ) {
+    val context = LocalContext.current
+    val darkTheme = when (themePreference) {
+        ThemePreference.SYSTEM -> isSystemInDarkTheme()
+        ThemePreference.LIGHT -> false
+        ThemePreference.DARK -> true
+    }
+    val reducedMotion = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f
+            ) == 0f
+        }.getOrDefault(false)
+    }
     val colors = if (darkTheme) DarkMalNoteColors else LightMalNoteColors
     val m3Colors = if (darkTheme) {
         darkColorScheme(
@@ -124,7 +144,10 @@ fun MalNoteTheme(
         )
     }
 
-    CompositionLocalProvider(LocalMalNoteColors provides colors) {
+    CompositionLocalProvider(
+        LocalMalNoteColors provides colors,
+        LocalReducedMotion provides reducedMotion
+    ) {
         MaterialTheme(
             colorScheme = m3Colors,
             typography = MalNoteTypography,

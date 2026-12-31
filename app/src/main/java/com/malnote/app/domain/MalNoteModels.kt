@@ -88,3 +88,26 @@ object TimestampFormatter {
         }
     }
 }
+
+enum class ThemePreference(val label: String) {
+    SYSTEM("시스템"),
+    LIGHT("라이트"),
+    DARK("다크")
+}
+
+object StorageStatsHelper {
+    private const val ONE_KB = 1024.0
+    private const val ONE_MB = 1024.0 * 1024.0
+
+    fun formatStorageMb(bytes: Long): String {
+        val safe = bytes.coerceAtLeast(0L)
+        return when {
+            safe == 0L -> "0 MB"
+            safe < 1024L * 1024L -> "${(safe / ONE_KB).toLong().coerceAtLeast(1L)} KB"
+            else -> String.format(java.util.Locale.US, "%.1f MB", safe / ONE_MB)
+        }
+    }
+
+    fun findAudioFilesOlderThan(notes: List<VoiceNote>, cutoffMillis: Long): List<VoiceNote> =
+        notes.filter { it.createdAtMillis < cutoffMillis && it.audioPath.isNotBlank() }
+}

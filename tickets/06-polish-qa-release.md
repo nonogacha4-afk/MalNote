@@ -4,8 +4,8 @@
 
 **Blocked by:** 05
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Dark and light themes verified via real emulator screenshots with zero clipping or overlap
-- [ ] Complete record -> search -> filter -> tap-to-seek -> edit -> share flow verified with 0 fatal crashes
-- [ ] `CODEBASE_MAP.md` refreshed and `v1.0.0` APK uploaded to Google Drive `Project/MalNote/releases`
+- [x] Dark and light themes verified via real emulator screenshots with zero clipping or overlap
+- [x] Complete record -> search -> filter -> tap-to-seek -> edit -> share flow verified with 0 fatal crashes
+- [x] `CODEBASE_MAP.md` refreshed and `v1.0.0` APK uploaded to Google Drive `Project/MalNote/releases`

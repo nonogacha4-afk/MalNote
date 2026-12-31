@@ -79,6 +79,8 @@ import com.malnote.app.data.ReleaseInfo
 import com.malnote.app.domain.AudioSessionPhase
 import com.malnote.app.domain.DownloadProgressTracker
 import com.malnote.app.domain.MalNoteTab
+import com.malnote.app.domain.StorageStatsHelper
+import com.malnote.app.domain.ThemePreference
 import com.malnote.app.ui.components.ApplePressSurface
 import com.malnote.app.ui.components.MalNoteFloatingDock
 import com.malnote.app.ui.screens.CalendarTabContent
@@ -87,6 +89,7 @@ import com.malnote.app.ui.screens.NoteDetailSheet
 import com.malnote.app.ui.screens.NotesTabContent
 import com.malnote.app.ui.screens.PlacesTabContent
 import com.malnote.app.ui.theme.LocalMalNoteColors
+import com.malnote.app.ui.theme.LocalReducedMotion
 import com.malnote.app.ui.theme.MalNoteSprings
 import kotlinx.coroutines.delay
 import java.io.File
@@ -94,6 +97,7 @@ import java.io.File
 @Composable
 fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
     val colors = LocalMalNoteColors.current
+    val reducedMotion = LocalReducedMotion.current
     val context = LocalContext.current
 
     val selectedTab by vm.selectedTab.collectAsStateWithLifecycle()
@@ -115,6 +119,8 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
     val toastMessage by vm.toastMessage.collectAsStateWithLifecycle()
     val updateState by vm.updateState.collectAsStateWithLifecycle()
     val transcribingNoteIds by vm.transcribingNoteIds.collectAsStateWithLifecycle()
+    val themePreference by vm.themePreference.collectAsStateWithLifecycle()
+    val audioStorageBytes by vm.audioStorageBytes.collectAsStateWithLifecycle()
 
     var isRecordSheetOpen by remember { mutableStateOf(false) }
     var isSettingsSheetOpen by remember { mutableStateOf(false) }
@@ -459,11 +465,11 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
             )
         }
 
-        // Live Recording Sheet
+        // Live Recording Sheet (respects OS reduced-motion)
         AnimatedVisibility(
             visible = isRecordSheetOpen,
-            enter = slideInVertically(MalNoteSprings.momentum()) { it },
-            exit = slideOutVertically(MalNoteSprings.default()) { it },
+            enter = if (reducedMotion) fadeIn(MalNoteSprings.default()) else slideInVertically(MalNoteSprings.momentum()) { it },
+            exit = if (reducedMotion) fadeOut(MalNoteSprings.default()) else slideOutVertically(MalNoteSprings.default()) { it },
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             LiveRecordingSheet(
@@ -492,8 +498,8 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
         // Note Detail Sheet (playback scrubber + tappable timestamps + edit/share/delete)
         AnimatedVisibility(
             visible = activeDetailNote != null,
-            enter = slideInVertically(MalNoteSprings.momentum()) { it },
-            exit = slideOutVertically(MalNoteSprings.default()) { it },
+            enter = if (reducedMotion) fadeIn(MalNoteSprings.default()) else slideInVertically(MalNoteSprings.momentum()) { it },
+            exit = if (reducedMotion) fadeOut(MalNoteSprings.default()) else slideOutVertically(MalNoteSprings.default()) { it },
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             activeDetailNote?.let { note ->
@@ -577,12 +583,17 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
         // Settings & In-App Update Sheet
         AnimatedVisibility(
             visible = isSettingsSheetOpen,
-            enter = slideInVertically(MalNoteSprings.momentum()) { it },
-            exit = slideOutVertically(MalNoteSprings.default()) { it },
+            enter = if (reducedMotion) fadeIn(MalNoteSprings.default()) else slideInVertically(MalNoteSprings.momentum()) { it },
+            exit = if (reducedMotion) fadeOut(MalNoteSprings.default()) else slideOutVertically(MalNoteSprings.default()) { it },
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             MalNoteSettingsSheet(
                 bottomInset = navPadding.calculateBottomPadding(),
+                noteCount = allNotes.size,
+                audioStorageBytes = audioStorageBytes,
+                themePreference = themePreference,
+                onSelectTheme = vm::setThemePreference,
+                onCleanupOldAudio = { vm.cleanupAudioOlderThanDays(30) },
                 updateState = updateState,
                 onCheckUpdate = { vm.checkForUpdate(manual = true) },
                 onStartDownload = vm::startUpdateDownload,
@@ -597,6 +608,11 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
 @Composable
 private fun MalNoteSettingsSheet(
     bottomInset: Dp,
+    noteCount: Int,
+    audioStorageBytes: Long,
+    themePreference: ThemePreference,
+    onSelectTheme: (ThemePreference) -> Unit,
+    onCleanupOldAudio: () -> Unit,
     updateState: UpdateUiState,
     onCheckUpdate: () -> Unit,
     onStartDownload: (ReleaseInfo) -> Unit,
@@ -650,6 +666,95 @@ private fun MalNoteSettingsSheet(
                         .background(colors.surfaceSecondary)
                 ) {
                     Icon(Icons.Rounded.Close, "닫기", tint = colors.inkSecondary, modifier = Modifier.size(18.dp))
+                }
+            }
+
+            // Screen theme selector (Apple segmented capsule)
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = colors.canvas,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "화면 테마",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.inkSecondary
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.surfaceSecondary)
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        ThemePreference.entries.forEach { pref ->
+                            val selected = themePreference == pref
+                            ApplePressSurface(
+                                onClick = { onSelectTheme(pref) },
+                                pressedScale = 0.96f,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(34.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) colors.surface else Color.Transparent)
+                            ) {
+                                Text(
+                                    text = pref.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (selected) colors.inkPrimary else colors.inkSecondary,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // On-device storage summary & 30-day audio cleanup
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = colors.canvas,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "내 폰 보관 용량",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.inkSecondary
+                        )
+                        Text(
+                            text = "총 ${noteCount}개 노트 · 오디오 ${StorageStatsHelper.formatStorageMb(audioStorageBytes)}",
+                            style = MaterialTheme.typography.bodyLarge.copy(fontFeatureSettings = "tnum"),
+                            fontWeight = FontWeight.Medium,
+                            color = colors.inkPrimary
+                        )
+                    }
+                    ApplePressSurface(onClick = onCleanupOldAudio) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = colors.surfaceSecondary
+                        ) {
+                            Text(
+                                text = "30일 정리",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.inkPrimary,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
                 }
             }
 

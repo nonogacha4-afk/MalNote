@@ -25,6 +25,8 @@ import com.malnote.app.domain.NoteSearchFilter
 import com.malnote.app.domain.NoteSource
 import com.malnote.app.domain.PlaceAlias
 import com.malnote.app.domain.PlaceSummary
+import com.malnote.app.domain.StorageStatsHelper
+import com.malnote.app.domain.ThemePreference
 import com.malnote.app.domain.TimeOfDayBucket
 import com.malnote.app.domain.TimestampFormatter
 import com.malnote.app.domain.TranscriptSegment
@@ -135,12 +137,61 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
+    private val prefs = appContext.getSharedPreferences("malnote_prefs", Context.MODE_PRIVATE)
+    private val _themePreference = MutableStateFlow(
+        runCatching {
+            ThemePreference.valueOf(prefs.getString("theme_preference", ThemePreference.SYSTEM.name) ?: ThemePreference.SYSTEM.name)
+        }.getOrDefault(ThemePreference.SYSTEM)
+    )
+    val themePreference: StateFlow<ThemePreference> = _themePreference.asStateFlow()
+
+    private val _audioStorageBytes = MutableStateFlow(0L)
+    val audioStorageBytes: StateFlow<Long> = _audioStorageBytes.asStateFlow()
+
     private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
     val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
     private var downloadJob: Job? = null
 
     init {
+        refreshAudioStorageBytes()
         checkForUpdate(manual = false)
+    }
+
+    fun setThemePreference(pref: ThemePreference) {
+        _themePreference.value = pref
+        prefs.edit().putString("theme_preference", pref.name).apply()
+    }
+
+    fun refreshAudioStorageBytes() {
+        viewModelScope.launch {
+            val dir = File(appContext.filesDir, "recordings")
+            val total = if (dir.exists()) {
+                dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+            } else {
+                0L
+            }
+            _audioStorageBytes.value = total
+        }
+    }
+
+    fun cleanupAudioOlderThanDays(days: Int = 30) {
+        viewModelScope.launch {
+            val cutoff = System.currentTimeMillis() - days.toLong() * 24L * 60L * 60L * 1000L
+            val candidates = StorageStatsHelper.findAudioFilesOlderThan(allNotes.value, cutoff)
+            var deletedCount = 0
+            for (note in candidates) {
+                val f = File(note.audioPath)
+                if (f.exists() && f.delete()) {
+                    deletedCount += 1
+                }
+            }
+            refreshAudioStorageBytes()
+            _toastMessage.value = if (deletedCount > 0) {
+                "${days}일 지난 원본 오디오 ${deletedCount}개를 정리했어요 (텍스트 유지)"
+            } else {
+                "${days}일 지난 정리 대상 오디오 파일이 없어요"
+            }
+        }
     }
 
     fun selectTab(tab: MalNoteTab) {
@@ -281,6 +332,7 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
                 )
                 _toastMessage.value = "저장 완료 · 오프라인 AI 받아쓰기 시작"
                 _activeDetailNoteId.value = savedId
+                refreshAudioStorageBytes()
                 transcribeNoteInternal(savedId, audioPath, title, durationMs)
             }.onFailure { err ->
                 _toastMessage.value = err.message ?: "녹음 저장에 실패했어요."
@@ -325,6 +377,7 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
                 _selectedTab.value = MalNoteTab.NOTES
                 _activeDetailNoteId.value = savedId
                 _toastMessage.value = "불러오기 완료 · 오프라인 AI 받아쓰기 시작"
+                refreshAudioStorageBytes()
                 transcribeNoteInternal(savedId, imported.localPath, imported.displayTitle, imported.durationMs)
             }.onFailure { err ->
                 _toastMessage.value = "파일 불러오기 실패: ${err.message ?: "지원하지 않는 형식"}"
@@ -433,6 +486,7 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
             if (_activeDetailNoteId.value == noteId) {
                 _activeDetailNoteId.value = null
             }
+            refreshAudioStorageBytes()
             _toastMessage.value = "노트를 삭제했어요."
         }
     }
