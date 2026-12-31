@@ -1,6 +1,6 @@
 ﻿# CODEBASE_MAP.md — 말노트 (MalNote Android)
 
-> Auto-indexed Line Map (`v0.4.0`, `versionCode = 5`). Refresh after edits with:
+> Auto-indexed Line Map (`v0.4.1`, `versionCode = 6`). Refresh after edits with:
 > `powershell -ExecutionPolicy Bypass -File scripts/update-map.ps1`
 
 ## Docs, Config & Scripts
@@ -17,7 +17,7 @@
 - `app/src/main/java/com/malnote/app/audio/AudioDecoder16k.kt` (150 L) - AudioDecoder16k(L16), resampleLinear(L136)
 - `app/src/main/java/com/malnote/app/audio/AudioImportHelper.kt` (96 L) - ImportedAudioFile(L14), AudioImportHelper(L25), readDurationMs(L85)
 - `app/src/main/java/com/malnote/app/audio/RecordingForegroundService.kt` (84 L) - RecordingForegroundService(L19), ensureChannel(L52), start(L71), stop(L78)
-- `app/src/main/java/com/malnote/app/audio/TinyAsrEngine.kt` (117 L) - TinyAsrEngine(L26)
+- `app/src/main/java/com/malnote/app/audio/TinyAsrEngine.kt` (127 L) - TinyAsrEngine(L28)
 - `app/src/main/java/com/malnote/app/data/AndroidPlaceResolver.kt` (88 L) - ResolvedPlace(L18), AndroidPlaceResolver(L30), readLastKnownLocation(L67)
 - `app/src/main/java/com/malnote/app/data/AppUpdater.kt` (187 L) - ReleaseInfo(L19), AppUpdater(L27), launchApkInstaller(L158), extractSemver(L172), compareSemver(L177)
 - `app/src/main/java/com/malnote/app/data/MalNoteDatabaseHelper.kt` (74 L) - MalNoteDatabaseHelper(L7)

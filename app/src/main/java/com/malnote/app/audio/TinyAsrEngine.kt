@@ -1,6 +1,8 @@
 package com.malnote.app.audio
 
 import android.content.Context
+import android.os.SystemClock
+import android.util.Log
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
@@ -20,7 +22,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
- * Bundled 100% offline Korean TinyASR engine backed by sherpa-onnx 2.0.4.
+ * Bundled 100% offline Korean Zipformer2 INT8 ASR engine backed by sherpa-onnx 2.0.4.
  * Processes audio in 28-second chunks so long (2h+) recordings stay well within mobile RAM.
  */
 class TinyAsrEngine(context: Context) : AsrEngine {
@@ -36,6 +38,7 @@ class TinyAsrEngine(context: Context) : AsrEngine {
     private suspend fun ensureRecognizer(): OfflineRecognizer = withContext(Dispatchers.IO) {
         initMutex.withLock {
             recognizer?.let { return@withLock it }
+            val t0 = SystemClock.elapsedRealtime()
             val config = OfflineRecognizerConfig(
                 featConfig = FeatureConfig(
                     sampleRate = AudioDecoder16k.TARGET_SAMPLE_RATE,
@@ -43,21 +46,23 @@ class TinyAsrEngine(context: Context) : AsrEngine {
                 ),
                 modelConfig = OfflineModelConfig(
                     transducer = OfflineTransducerModelConfig(
-                        encoder = "$ASSET_DIR/encoder.int8.onnx",
-                        decoder = "$ASSET_DIR/decoder.int8.onnx",
-                        joiner = "$ASSET_DIR/joiner.int8.onnx"
+                        encoder = "$ASSET_DIR/encoder-epoch-99-avg-1.int8.onnx",
+                        decoder = "$ASSET_DIR/decoder-epoch-99-avg-1.int8.onnx",
+                        joiner = "$ASSET_DIR/joiner-epoch-99-avg-1.int8.onnx"
                     ),
                     tokens = "$ASSET_DIR/tokens.txt",
                     numThreads = 2,
                     debug = false,
                     provider = "cpu",
-                    modelType = "tiny_asr"
+                    modelType = ""
                 ),
                 decodingMethod = "greedy_search"
             )
+            Log.i(TAG, "Initializing OfflineRecognizer from assets/$ASSET_DIR ...")
             val rec = OfflineRecognizer(assetManager = appContext.assets, config = config)
             recognizer = rec
             _isReady.value = true
+            Log.i(TAG, "OfflineRecognizer ready in ${SystemClock.elapsedRealtime() - t0}ms")
             rec
         }
     }
@@ -65,7 +70,9 @@ class TinyAsrEngine(context: Context) : AsrEngine {
     override suspend fun transcribeFile(audioPath: String): List<TranscriptSegment> =
         withContext(Dispatchers.IO) {
             val rec = ensureRecognizer()
+            val tDecode0 = SystemClock.elapsedRealtime()
             val samples = AudioDecoder16k.decodeTo16kMonoFloat(audioPath)
+            Log.i(TAG, "Decoded ${samples.size} samples (16kHz) from $audioPath in ${SystemClock.elapsedRealtime() - tDecode0}ms")
             if (samples.isEmpty()) return@withContext emptyList()
 
             val chunkSamples = CHUNK_SECONDS * AudioDecoder16k.TARGET_SAMPLE_RATE
@@ -77,13 +84,14 @@ class TinyAsrEngine(context: Context) : AsrEngine {
                 val offsetMs = (start.toLong() * 1000L) / AudioDecoder16k.TARGET_SAMPLE_RATE
                 val chunkDurMs = (slice.size.toLong() * 1000L) / AudioDecoder16k.TARGET_SAMPLE_RATE
 
-                // Skip trailing ultra-short slices below TinyASR minimum frame count (~0.25s)
+                // Skip trailing ultra-short slices (~0.25s)
                 if (slice.size >= AudioDecoder16k.TARGET_SAMPLE_RATE / 4) {
                     val stream = rec.createStream()
                     try {
                         stream.acceptWaveform(slice, AudioDecoder16k.TARGET_SAMPLE_RATE)
                         rec.decode(stream)
                         val result = rec.getResult(stream)
+                        Log.i(TAG, "Chunk offset=${offsetMs}ms len=${chunkDurMs}ms text='${result.text}' tokens=${result.tokens.size}")
                         val built = TranscriptSegmentBuilder.buildSegments(
                             tokens = result.tokens.toList(),
                             timestampsSec = result.timestamps,
@@ -98,6 +106,7 @@ class TinyAsrEngine(context: Context) : AsrEngine {
                 }
                 start = end
             }
+            Log.i(TAG, "Transcription done: ${allSegments.size} segments")
             allSegments
         }
 
@@ -111,7 +120,8 @@ class TinyAsrEngine(context: Context) : AsrEngine {
     }
 
     companion object {
-        private const val ASSET_DIR = "tinyasr-ko"
+        private const val TAG = "MalNoteASR"
+        private const val ASSET_DIR = "asr-ko"
         private const val CHUNK_SECONDS = 28
     }
 }
