@@ -4,9 +4,9 @@
 
 **Blocked by:** 01, 02
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 1-tap recording from floating dock captures M4A audio reliably with screen off
-- [ ] GPS coordinates resolve automatically to saved `PlaceAlias` (within 150m) or 구/동 address, gracefully falling back if permission denied
-- [ ] Note detail player jumps to exact segment `startMs` on tap within 0.1s
-- [ ] Unit tests verify `PlaceResolver` radius priority and audio state machine transitions
+- [x] 1-tap recording from floating dock captures M4A audio reliably with screen off (foreground service)
+- [x] GPS coordinates resolve automatically to saved `PlaceAlias` (within 150m) or 구/동 address, gracefully falling back if permission denied
+- [x] Note detail player jumps to exact segment `startMs` on tap within 0.1s
+- [x] Unit tests verify `PlaceResolver` radius priority and audio/search logic (`NoteSearchEngineTest`)

@@ -1,0 +1,469 @@
+package com.malnote.app.ui
+
+import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.malnote.app.BuildConfig
+import com.malnote.app.audio.AndroidAudioSessionController
+import com.malnote.app.data.AndroidPlaceResolver
+import com.malnote.app.data.AppUpdater
+import com.malnote.app.data.ReleaseInfo
+import com.malnote.app.data.ResolvedPlace
+import com.malnote.app.data.SqliteNoteSearchRepository
+import com.malnote.app.domain.AudioSessionState
+import com.malnote.app.domain.DownloadProgressSnapshot
+import com.malnote.app.domain.MalNoteTab
+import com.malnote.app.domain.NoteSearchFilter
+import com.malnote.app.domain.NoteSource
+import com.malnote.app.domain.PlaceAlias
+import com.malnote.app.domain.PlaceSummary
+import com.malnote.app.domain.TimeOfDayBucket
+import com.malnote.app.domain.TimestampFormatter
+import com.malnote.app.domain.TranscriptSegment
+import com.malnote.app.domain.VoiceNote
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.io.File
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.YearMonth
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+sealed interface UpdateUiState {
+    data object Idle : UpdateUiState
+    data object Checking : UpdateUiState
+    data object UpToDate : UpdateUiState
+    data class Available(val release: ReleaseInfo) : UpdateUiState
+    data class Downloading(val release: ReleaseInfo, val snapshot: DownloadProgressSnapshot) : UpdateUiState
+    data class ReadyToInstall(val release: ReleaseInfo, val apkFile: File) : UpdateUiState
+    data class Error(val message: String, val retryRelease: ReleaseInfo? = null) : UpdateUiState
+}
+
+enum class DateRangePreset(val label: String) {
+    ALL("전체"),
+    TODAY("오늘"),
+    LAST_7_DAYS("최근 7일"),
+    THIS_MONTH("이번 달")
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class MalNoteViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appContext = application.applicationContext
+    val repository = SqliteNoteSearchRepository(appContext)
+    val audioController = AndroidAudioSessionController(appContext)
+    private val placeResolver = AndroidPlaceResolver(appContext) { repository.getPlaceAliasesSnapshot() }
+
+    private val _selectedTab = MutableStateFlow(MalNoteTab.NOTES)
+    val selectedTab: StateFlow<MalNoteTab> = _selectedTab.asStateFlow()
+
+    private val _filter = MutableStateFlow(NoteSearchFilter())
+    val filter: StateFlow<NoteSearchFilter> = _filter.asStateFlow()
+
+    private val _datePreset = MutableStateFlow(DateRangePreset.ALL)
+    val datePreset: StateFlow<DateRangePreset> = _datePreset.asStateFlow()
+
+    val notes: StateFlow<List<VoiceNote>> = _filter
+        .flatMapLatest { f -> repository.observeNotes(f) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val allNotes: StateFlow<List<VoiceNote>> = repository
+        .observeNotes(NoteSearchFilter())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val placeSummaries: StateFlow<List<PlaceSummary>> = repository
+        .observePlaces()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val placeAliases: StateFlow<List<PlaceAlias>> = repository
+        .observePlaceAliases()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _calendarMonth = MutableStateFlow(YearMonth.now())
+    val calendarMonth: StateFlow<YearMonth> = _calendarMonth.asStateFlow()
+
+    private val _selectedCalendarDay = MutableStateFlow(LocalDate.now().dayOfMonth)
+    val selectedCalendarDay: StateFlow<Int> = _selectedCalendarDay.asStateFlow()
+
+    val calendarDayCounts: StateFlow<Map<Int, Int>> = _calendarMonth
+        .flatMapLatest { ym -> repository.observeDayCounts(ym.year, ym.monthValue) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    private val _activeDetailNoteId = MutableStateFlow<Long?>(null)
+    val activeDetailNoteId: StateFlow<Long?> = _activeDetailNoteId.asStateFlow()
+
+    val activeNoteSegments: StateFlow<List<TranscriptSegment>> = _activeDetailNoteId
+        .flatMapLatest { id ->
+            if (id != null) repository.observeSegments(id)
+            else kotlinx.coroutines.flow.flowOf(emptyList())
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val audioState: StateFlow<AudioSessionState> = audioController.state
+    val waveformHistory: StateFlow<List<Float>> = audioController.waveformHistory
+    val amplitude: StateFlow<Float> = audioController.amplitude
+    val playbackDurationMs: StateFlow<Long> = audioController.playbackDurationMs
+    val isPlaybackPaused: StateFlow<Boolean> = audioController.isPlaybackPaused
+
+    private val _recordingPlace = MutableStateFlow(ResolvedPlace("위치 확인 중…", null, null))
+    val recordingPlace: StateFlow<ResolvedPlace> = _recordingPlace.asStateFlow()
+
+    private val _toastMessage = MutableStateFlow<String?>(null)
+    val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
+
+    private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
+    val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
+    private var downloadJob: Job? = null
+
+    init {
+        checkForUpdate(manual = false)
+    }
+
+    fun selectTab(tab: MalNoteTab) {
+        _selectedTab.value = tab
+    }
+
+    fun clearToast() {
+        _toastMessage.value = null
+    }
+
+    fun setSearchQuery(query: String) {
+        _filter.value = _filter.value.copy(query = query)
+    }
+
+    fun selectDatePreset(preset: DateRangePreset) {
+        _datePreset.value = preset
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        val (start, end) = when (preset) {
+            DateRangePreset.ALL -> null to null
+            DateRangePreset.TODAY -> {
+                today.atStartOfDay(zone).toInstant().toEpochMilli() to
+                    today.atTime(LocalTime.MAX).atZone(zone).toInstant().toEpochMilli()
+            }
+            DateRangePreset.LAST_7_DAYS -> {
+                today.minusDays(6).atStartOfDay(zone).toInstant().toEpochMilli() to
+                    today.atTime(LocalTime.MAX).atZone(zone).toInstant().toEpochMilli()
+            }
+            DateRangePreset.THIS_MONTH -> {
+                val ym = YearMonth.from(today)
+                ym.atDay(1).atStartOfDay(zone).toInstant().toEpochMilli() to
+                    ym.atEndOfMonth().atTime(LocalTime.MAX).atZone(zone).toInstant().toEpochMilli()
+            }
+        }
+        _filter.value = _filter.value.copy(startDateMillis = start, endDateMillis = end)
+    }
+
+    fun selectPlaceFilter(placeLabel: String?) {
+        _filter.value = _filter.value.copy(
+            placeLabel = if (_filter.value.placeLabel == placeLabel) null else placeLabel
+        )
+    }
+
+    fun jumpToPlaceInNotes(placeLabel: String) {
+        _filter.value = NoteSearchFilter(placeLabel = placeLabel)
+        _datePreset.value = DateRangePreset.ALL
+        _selectedTab.value = MalNoteTab.NOTES
+    }
+
+    fun selectTimeOfDayFilter(bucket: TimeOfDayBucket?) {
+        _filter.value = _filter.value.copy(
+            timeOfDay = if (_filter.value.timeOfDay == bucket) null else bucket
+        )
+    }
+
+    fun resetFilters() {
+        _datePreset.value = DateRangePreset.ALL
+        _filter.value = NoteSearchFilter()
+    }
+
+    fun stepCalendarMonth(delta: Long) {
+        val next = _calendarMonth.value.plusMonths(delta)
+        _calendarMonth.value = next
+        _selectedCalendarDay.value = _selectedCalendarDay.value.coerceIn(1, next.lengthOfMonth())
+    }
+
+    fun selectCalendarDay(day: Int) {
+        _selectedCalendarDay.value = day.coerceIn(1, _calendarMonth.value.lengthOfMonth())
+    }
+
+    fun openNoteDetail(noteId: Long) {
+        _activeDetailNoteId.value = noteId
+    }
+
+    fun closeNoteDetail() {
+        _activeDetailNoteId.value = null
+    }
+
+    fun startRecordingSession() {
+        viewModelScope.launch {
+            _recordingPlace.value = ResolvedPlace("위치 확인 중…", null, null)
+            launch {
+                _recordingPlace.value = placeResolver.resolveCurrentLocation()
+            }
+            val result = audioController.startRecording()
+            result.onFailure { err ->
+                _toastMessage.value = err.message ?: "마이크 권한을 확인해 주세요."
+            }
+        }
+    }
+
+    fun pauseRecording() = audioController.pauseRecording()
+    fun resumeRecording() = audioController.resumeRecording()
+
+    fun discardRecording() {
+        audioController.discardRecording()
+        _toastMessage.value = "녹음을 취소했어요."
+    }
+
+    fun stopAndSaveRecording() {
+        viewModelScope.launch {
+            val result = audioController.stopRecording()
+            result.onSuccess { (audioPath, durationMs) ->
+                if (durationMs < 400L) {
+                    runCatching { File(audioPath).delete() }
+                    _toastMessage.value = "녹음이 너무 짧아 저장하지 않았어요."
+                    return@onSuccess
+                }
+                val nowMs = System.currentTimeMillis()
+                val localDateTime = Instant.ofEpochMilli(nowMs).atZone(ZoneId.systemDefault())
+                val bucket = TimeOfDayBucket.fromHour(localDateTime.hour)
+                val place = _recordingPlace.value.let {
+                    if (it.label == "위치 확인 중…") ResolvedPlace("장소 미지정", null, null) else it
+                }
+                val titleFormatter = DateTimeFormatter.ofPattern("M월 d일 HH:mm 메모", Locale.KOREA)
+                val title = localDateTime.format(titleFormatter)
+                val placeholderText = "음성 녹음 (${TimestampFormatter.formatMs(durationMs)}) · T4에서 36MB 오프라인 자동 받아쓰기가 연결됩니다. 지금 바로 텍스트를 직접 메모할 수 있어요."
+                val savedId = repository.saveNote(
+                    note = VoiceNote(
+                        title = title,
+                        createdAtMillis = nowMs,
+                        durationMs = durationMs,
+                        timeOfDay = bucket,
+                        placeLabel = place.label,
+                        latitude = place.latitude,
+                        longitude = place.longitude,
+                        audioPath = audioPath,
+                        transcriptText = placeholderText,
+                        source = NoteSource.RECORDED
+                    ),
+                    segments = listOf(
+                        TranscriptSegment(
+                            startMs = 0L,
+                            endMs = durationMs,
+                            text = placeholderText
+                        )
+                    )
+                )
+                _toastMessage.value = "말노트 저장 완료 (${TimestampFormatter.formatMs(durationMs)})"
+                _activeDetailNoteId.value = savedId
+            }.onFailure { err ->
+                _toastMessage.value = err.message ?: "녹음 저장에 실패했어요."
+            }
+        }
+    }
+
+    fun togglePlayNote(note: VoiceNote) {
+        viewModelScope.launch {
+            val cur = audioController.state.value
+            if (cur.activeNoteId == note.id) {
+                audioController.togglePausePlayback()
+            } else {
+                audioController.play(note.id, note.audioPath, 0L)
+            }
+        }
+    }
+
+    fun playNoteAt(note: VoiceNote, startMs: Long) {
+        viewModelScope.launch {
+            audioController.play(note.id, note.audioPath, startMs)
+        }
+    }
+
+    fun seekPlayback(positionMs: Long) {
+        viewModelScope.launch {
+            audioController.seekTo(positionMs)
+        }
+    }
+
+    fun skipPlaybackBy(deltaMs: Long) {
+        viewModelScope.launch {
+            val next = (audioController.state.value.playbackPositionMs + deltaMs).coerceAtLeast(0L)
+            audioController.seekTo(next)
+        }
+    }
+
+    fun updateNoteMeta(noteId: Long, title: String, placeLabel: String) {
+        viewModelScope.launch {
+            repository.updateNoteMeta(noteId, title, placeLabel)
+            _toastMessage.value = "노트 정보를 저장했어요."
+        }
+    }
+
+    fun updateSegmentText(segmentId: Long, newText: String) {
+        viewModelScope.launch {
+            repository.updateSegmentText(segmentId, newText)
+            _toastMessage.value = "내용을 수정했어요."
+        }
+    }
+
+    fun addMemoSegment(noteId: Long, startMs: Long, text: String) {
+        if (text.isBlank()) return
+        viewModelScope.launch {
+            repository.addSegment(noteId, startMs, startMs + 3000L, text)
+            _toastMessage.value = "${TimestampFormatter.formatMs(startMs)} 구간 메모 추가됨"
+        }
+    }
+
+    fun deleteNote(noteId: Long) {
+        viewModelScope.launch {
+            if (audioController.state.value.activeNoteId == noteId) {
+                audioController.stopPlayback()
+            }
+            repository.deleteNote(noteId)
+            if (_activeDetailNoteId.value == noteId) {
+                _activeDetailNoteId.value = null
+            }
+            _toastMessage.value = "노트를 삭제했어요."
+        }
+    }
+
+    fun registerCurrentPlaceAlias(label: String) {
+        val trimmed = label.trim()
+        if (trimmed.isEmpty()) {
+            _toastMessage.value = "장소 이름을 입력해 주세요."
+            return
+        }
+        viewModelScope.launch {
+            val loc = placeResolver.readLastKnownLocation()
+            if (loc == null) {
+                _toastMessage.value = "현재 GPS 위치를 찾을 수 없어요. 위치 권한과 GPS를 확인해 주세요."
+                return@launch
+            }
+            repository.upsertPlaceAlias(
+                PlaceAlias(
+                    label = trimmed,
+                    latitude = loc.latitude,
+                    longitude = loc.longitude,
+                    radiusMeters = 150.0
+                )
+            )
+            _toastMessage.value = "'$trimmed' (반경 150m) 장소 별명을 등록했어요."
+        }
+    }
+
+    fun deletePlaceAlias(aliasId: Long) {
+        viewModelScope.launch {
+            repository.deletePlaceAlias(aliasId)
+            _toastMessage.value = "장소 별명을 삭제했어요."
+        }
+    }
+
+    fun copyNoteText(context: Context, note: VoiceNote) {
+        val formatted = buildExportText(note)
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(note.title, formatted))
+        _toastMessage.value = "클립보드에 복사했어요."
+    }
+
+    fun shareNoteText(context: Context, note: VoiceNote) {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, note.title)
+            putExtra(Intent.EXTRA_TEXT, buildExportText(note))
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(intent, "말노트 공유하기").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
+    private fun buildExportText(note: VoiceNote): String {
+        val dt = Instant.ofEpochMilli(note.createdAtMillis).atZone(ZoneId.systemDefault())
+            .format(DateTimeFormatter.ofPattern("yyyy년 M월 d일 HH:mm", Locale.KOREA))
+        return buildString {
+            appendLine(note.title)
+            appendLine("$dt · ${note.timeOfDay.label} · ${note.placeLabel} · ${TimestampFormatter.formatMs(note.durationMs)}")
+            appendLine()
+            append(note.transcriptText)
+        }
+    }
+
+    fun checkForUpdate(manual: Boolean) {
+        val cur = _updateState.value
+        if (cur is UpdateUiState.Checking || cur is UpdateUiState.Downloading) return
+        if (manual) _updateState.value = UpdateUiState.Checking
+        viewModelScope.launch {
+            val result = AppUpdater.checkLatestRelease(BuildConfig.VERSION_NAME)
+            result.onSuccess { release ->
+                _updateState.value = when {
+                    release != null -> UpdateUiState.Available(release)
+                    manual -> UpdateUiState.UpToDate
+                    else -> UpdateUiState.Idle
+                }
+            }.onFailure { err ->
+                _updateState.value = if (manual) {
+                    UpdateUiState.Error(err.message ?: "업데이트 확인에 실패했어요.")
+                } else {
+                    UpdateUiState.Idle
+                }
+            }
+        }
+    }
+
+    fun startUpdateDownload(release: ReleaseInfo) {
+        if (_updateState.value is UpdateUiState.Downloading) return
+        _updateState.value = UpdateUiState.Downloading(
+            release,
+            DownloadProgressSnapshot(totalBytes = release.sizeBytes)
+        )
+        val job = viewModelScope.launch {
+            try {
+                val res = AppUpdater.downloadApk(appContext, release.apkDownloadUrl) { snapshot ->
+                    _updateState.value = UpdateUiState.Downloading(release, snapshot)
+                }
+                res.onSuccess { apkFile ->
+                    _updateState.value = UpdateUiState.ReadyToInstall(release, apkFile)
+                    AppUpdater.launchApkInstaller(appContext, apkFile)
+                }.onFailure { err ->
+                    _updateState.value = UpdateUiState.Error(
+                        message = err.message ?: "다운로드에 실패했어요.",
+                        retryRelease = release
+                    )
+                }
+            } catch (ce: CancellationException) {
+                _updateState.value = UpdateUiState.Available(release)
+                throw ce
+            } finally {
+                downloadJob = null
+            }
+        }
+        downloadJob = job
+    }
+
+    fun cancelUpdateDownload() {
+        downloadJob?.cancel()
+    }
+
+    fun installApk(apkFile: File) {
+        AppUpdater.launchApkInstaller(appContext, apkFile)
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        audioController.release()
+    }
+}

@@ -4,8 +4,8 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** in-progress
+**Status:** done
 
-- [ ] Google Drive `Project/MalNote` (`docs`, `tickets`, `releases`) folders created and synced
-- [ ] Pure domain models, 4 seam interfaces, Apple theme tokens/springs, and floating dock implemented
-- [ ] Unit tests pass (`DomainModelsTest`) and `assembleDebug` builds cleanly
+- [x] Google Drive `Project/MalNote` (`docs`, `tickets`, `releases`) folders created and synced
+- [x] Pure domain models, 4 seam interfaces, Apple theme tokens/springs, and floating dock implemented
+- [x] Unit tests pass (`DomainModelsTest`) and `assembleDebug` builds cleanly
