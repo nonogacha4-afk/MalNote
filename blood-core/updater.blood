@@ -1,0 +1,132 @@
+namespace malnote_core.updater
+
+const MIN_VALID_APK_BYTES: i64 = 1024i64
+
+fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Finds first occurrence of `\d+\.\d+\.\d+` in raw; returns "0.0.0" if absent.
+pub fn extract_semver(raw: str) -> str {
+    let n = raw.len()
+    let i = 0u64
+    loop {
+        if i >= n { break }
+        if is_digit(raw.byte(i)) {
+            let p1_start = i
+            let j = i
+            loop {
+                if j >= n || !is_digit(raw.byte(j)) { break }
+                j = j + 1u64
+            }
+            if j < n && raw.byte(j) == 46u8 {
+                let p2_start = j + 1u64
+                let k = p2_start
+                loop {
+                    if k >= n || !is_digit(raw.byte(k)) { break }
+                    k = k + 1u64
+                }
+                if k > p2_start && k < n && raw.byte(k) == 46u8 {
+                    let p3_start = k + 1u64
+                    let m = p3_start
+                    loop {
+                        if m >= n || !is_digit(raw.byte(m)) { break }
+                        m = m + 1u64
+                    }
+                    if m > p3_start {
+                        let v: view str = raw[p1_start..m]
+                        return v.to_owned()
+                    }
+                }
+            }
+            i = j
+        } else {
+            i = i + 1u64
+        }
+    }
+    "0.0.0"
+}
+
+fn parse_part(parts: [str], idx: u64) -> i64 {
+    if idx >= parts.len() { return 0i64 }
+    let s = parts[idx].trim()
+    if s.is_empty() { return 0i64 }
+    let parsed: Option<i64> = try std.num.parse_i64(s)
+    parsed ?? 0i64
+}
+
+pub fn compare_semver(a: str, b: str) -> i32 {
+    let pa = a.split(".")
+    let pb = b.split(".")
+    for i in 0u64..3u64 {
+        let va = parse_part(pa, i)
+        let vb = parse_part(pb, i)
+        if va < vb { return -1i32 }
+        if va > vb { return 1i32 }
+    }
+    0i32
+}
+
+pub fn compute_rate(downloaded_bytes: i64, elapsed_ms: i64) -> i64 {
+    if elapsed_ms <= 0i64 || downloaded_bytes <= 0i64 {
+        return 0i64
+    }
+    (downloaded_bytes * 1000i64) / elapsed_ms
+}
+
+pub fn format_bytes_mb(bytes: i64) -> str {
+    let safe = if bytes < 0i64 { 0i64 } else { bytes }
+    let mb = safe.to_f64() / 1048576.0f64
+    let out = ""
+    std.text.push_f64(mut out, mb, 1u8)
+    out
+}
+
+pub fn format_speed(bytes_per_second: i64) -> str {
+    if bytes_per_second <= 0i64 {
+        return ""
+    }
+    if bytes_per_second < 1048576i64 {
+        let kb = bytes_per_second / 1024i64
+        let clamped = if kb < 1i64 { 1i64 } else { kb }
+        let out = ""
+        std.text.push_i64(mut out, clamped)
+        out.push(" KB/s")
+        return out
+    }
+    let mb = bytes_per_second.to_f64() / 1048576.0f64
+    let out = ""
+    std.text.push_f64(mut out, mb, 1u8)
+    out.push(" MB/s")
+    out
+}
+
+pub fn format_progress_label(downloaded: i64, total: i64, rate: i64) -> str {
+    let speed = format_speed(rate)
+    let out = ""
+    if total > 0i64 {
+        let raw_frac = downloaded.to_f64() / total.to_f64()
+        let frac = std.f64.clamp(raw_frac, 0.0f64, 1.0f64)
+        let pct = std.f64.round(frac * 100.0f64).to_i64()
+        std.text.push_i64(mut out, pct)
+        out.push("% · ")
+        out.push(format_bytes_mb(downloaded))
+        out.push(" / ")
+        out.push(format_bytes_mb(total))
+        out.push(" MB")
+    } else {
+        out.push(format_bytes_mb(downloaded))
+        out.push(" MB 내려받는 중…")
+    }
+    if !speed.is_empty() {
+        out.push(" · ")
+        out.push(speed)
+    }
+    out
+}
+
+pub fn validate_downloaded_apk(actual_bytes: i64, expected_bytes: i64) -> bool {
+    if actual_bytes < MIN_VALID_APK_BYTES { return false }
+    if expected_bytes > 0i64 && actual_bytes < expected_bytes { return false }
+    true
+}

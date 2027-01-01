@@ -1,0 +1,209 @@
+namespace malnote_core.tests
+
+test "time_of_day_from_hour covers all ranges and wrap" {
+    assert malnote_core.time.time_of_day_from_hour(0i32) == 0i32
+    assert malnote_core.time.time_of_day_from_hour(5i32) == 0i32
+    assert malnote_core.time.time_of_day_from_hour(6i32) == 1i32
+    assert malnote_core.time.time_of_day_from_hour(11i32) == 1i32
+    assert malnote_core.time.time_of_day_from_hour(12i32) == 2i32
+    assert malnote_core.time.time_of_day_from_hour(17i32) == 2i32
+    assert malnote_core.time.time_of_day_from_hour(18i32) == 3i32
+    assert malnote_core.time.time_of_day_from_hour(23i32) == 3i32
+    assert malnote_core.time.time_of_day_from_hour(24i32) == 0i32
+    assert malnote_core.time.time_of_day_from_hour(-1i32) == 3i32
+    assert malnote_core.time.time_of_day_label(0i32) == "새벽"
+    assert malnote_core.time.time_of_day_label(1i32) == "오전"
+    assert malnote_core.time.time_of_day_label(2i32) == "오후"
+    assert malnote_core.time.time_of_day_label(3i32) == "저녁"
+}
+
+test "format_ms handles negative subhour and multihour" {
+    assert malnote_core.time.format_ms(-500i64) == "00:00"
+    assert malnote_core.time.format_ms(9400i64) == "00:09"
+    assert malnote_core.time.format_ms(225000i64) == "03:45"
+    assert malnote_core.time.format_ms(3725000i64) == "1:02:05"
+}
+
+test "format_storage_mb handles zero kb and mb" {
+    assert malnote_core.time.format_storage_mb(-100i64) == "0 MB"
+    assert malnote_core.time.format_storage_mb(0i64) == "0 MB"
+    assert malnote_core.time.format_storage_mb(512i64 * 1024i64) == "512 KB"
+    assert malnote_core.time.format_storage_mb(19398656i64) == "18.5 MB"
+}
+
+test "civil calendar round-trip KST" {
+    let ms = malnote_core.time.ymd_hms_to_epoch_ms(2026i32, 12i32, 31i32, 14i32, 30i32, 25i32, 540i32)
+    let .Some(epoch) = ms else { assert false; return }
+    let dt = malnote_core.time.epoch_ms_to_ymd_hms(epoch, 540i32)
+    assert dt.year == 2026i32
+    assert dt.month == 12i32
+    assert dt.day == 31i32
+    assert dt.hour == 14i32
+    assert dt.minute == 30i32
+    assert dt.second == 25i32
+    assert malnote_core.time.format_korean_datetime(epoch, 540i32) == "2026년 12월 31일 14:30"
+    assert malnote_core.time.ymd_hms_to_epoch_ms(2026i32, 13i32, 1i32, 0i32, 0i32, 0i32, 540i32) is .None
+    assert malnote_core.time.ymd_hms_to_epoch_ms(2024i32, 2i32, 29i32, 0i32, 0i32, 0i32, 540i32) is .Some(_)
+    assert malnote_core.time.ymd_hms_to_epoch_ms(2026i32, 2i32, 29i32, 0i32, 0i32, 0i32, 540i32) is .None
+}
+
+test "haversine and place alias 150m matching" {
+    let dist = malnote_core.geo.haversine_meters(37.4980f64, 127.0276f64, 37.4990f64, 127.0276f64)
+    assert dist > 105.0f64 && dist < 118.0f64
+    let aliases: Vec<malnote_core.geo.PlaceAlias> = [
+        malnote_core.geo.PlaceAlias { id: 1i64, label: "집", latitude: 37.4980f64, longitude: 127.0276f64, radius_meters: 150.0f64 },
+        malnote_core.geo.PlaceAlias { id: 2i64, label: "카페", latitude: 37.4984f64, longitude: 127.0276f64, radius_meters: 150.0f64 }
+    ]
+    let hit = malnote_core.geo.match_place_alias_index(37.49835f64, 127.0276f64, aliases)
+    assert hit == .Some(1u64)
+    let miss = malnote_core.geo.match_place_alias_index(37.5200f64, 127.0500f64, aliases)
+    assert miss is .None
+}
+
+fn kst_ms(y: i32, m: i32, d: i32, h: i32) -> i64 {
+    malnote_core.time.ymd_hms_to_epoch_ms(y, m, d, h, 0i32, 0i32, 540i32) ?? 0i64
+}
+
+fn sample_notes() -> Vec<malnote_core.search.NoteRecord> {
+    [
+        malnote_core.search.NoteRecord {
+            id: 1i64, title: "소아과 진료 메모", created_at_ms: kst_ms(2026i32, 12i32, 5i32, 10i32),
+            duration_ms: 120000i64, time_of_day: 1i32, place_label: "병원",
+            transcript_text: "삼성서울병원에서 다음주 예방접종 안내 받음", is_imported: false
+        },
+        malnote_core.search.NoteRecord {
+            id: 2i64, title: "저녁 아이디어", created_at_ms: kst_ms(2026i32, 12i32, 5i32, 21i32),
+            duration_ms: 45000i64, time_of_day: 3i32, place_label: "집",
+            transcript_text: "말노트 검색 화면을 더 깔끔하게 다듬기", is_imported: false
+        },
+        malnote_core.search.NoteRecord {
+            id: 3i64, title: "주간 회의", created_at_ms: kst_ms(2026i32, 12i32, 18i32, 14i32),
+            duration_ms: 900000i64, time_of_day: 2i32, place_label: "회사",
+            transcript_text: "연말 배포 일정 점검 및 병원 복지 항목 확인", is_imported: false
+        }
+    ]
+}
+
+test "search compound filter sort day counts and place summary" {
+    let notes = sample_notes()
+    assert malnote_core.search.matches(notes[0u64], malnote_core.search.SearchFilter { query: "병원" })
+    assert malnote_core.search.matches(notes[0u64], malnote_core.search.SearchFilter { query: "예방접종 안내" })
+    assert !malnote_core.search.matches(notes[0u64], malnote_core.search.SearchFilter { query: "카페" })
+
+    let compound = malnote_core.search.SearchFilter {
+        query: "병원",
+        start_date_ms: .Some(kst_ms(2026i32, 12i32, 1i32, 0i32)),
+        end_date_ms: .Some(kst_ms(2026i32, 12i32, 10i32, 23i32)),
+        place_label: .Some("병원"),
+        time_of_day: .Some(1i32)
+    }
+    let filtered = malnote_core.search.filter_and_sort_ids(notes, compound)
+    assert filtered.len() == 1u64
+    assert filtered[0u64] == 1i64
+
+    let all_ids = malnote_core.search.filter_and_sort_ids(notes, malnote_core.search.SearchFilter {})
+    assert all_ids.len() == 3u64
+    assert all_ids[0u64] == 3i64
+    assert all_ids[1u64] == 2i64
+    assert all_ids[2u64] == 1i64
+
+    let dc = malnote_core.search.compute_day_counts(notes, 2026i32, 12i32, 540i32)
+    assert dc.len() == 2u64
+    assert dc[0u64].day == 5i32 && dc[0u64].count == 2i32
+    assert dc[1u64].day == 18i32 && dc[1u64].count == 1i32
+    assert malnote_core.search.compute_day_counts(notes, 2026i32, 11i32, 540i32).len() == 0u64
+
+    notes.push(malnote_core.search.NoteRecord {
+        id: 4i64, title: "아침 기록", created_at_ms: kst_ms(2026i32, 12i32, 20i32, 8i32),
+        duration_ms: 15000i64, time_of_day: 1i32, place_label: "집",
+        transcript_text: "우유 사기", is_imported: false
+    })
+    let places = malnote_core.search.summarize_places(notes)
+    assert places.len() == 3u64
+    assert places[0u64].place_label == "집"
+    assert places[0u64].note_count == 2i32
+}
+
+test "segmenter joins SentencePiece tokens splits pauses and derives Korean auto title" {
+    let toks1: Vec<str> = ["▁안녕", "하세요", "▁오늘", "▁날씨", "▁좋아요"]
+    let ts1: Vec<f32> = [0.1f32, 0.3f32, 0.6f32, 0.9f32, 1.2f32]
+    let segs1 = malnote_core.segment.build_segments(toks1, ts1, 10000i64, "", 0i64)
+    assert segs1.len() == 1u64
+    assert segs1[0u64].text == "안녕하세요 오늘 날씨 좋아요"
+    assert segs1[0u64].start_ms == 10100i64
+
+    let toks2: Vec<str> = ["▁첫째", "▁문장.", "▁둘째", "▁문장", "▁계속", "▁그리고", "▁다음"]
+    let ts2: Vec<f32> = [0.0f32, 0.4f32, 0.8f32, 1.1f32, 1.4f32, 3.0f32, 3.3f32]
+    let segs2 = malnote_core.segment.build_segments(toks2, ts2, 0i64, "", 0i64)
+    assert segs2.len() == 3u64
+    assert segs2[0u64].text == "첫째 문장."
+    assert segs2[1u64].text == "둘째 문장 계속"
+    assert segs2[2u64].text == "그리고 다음"
+
+    let empty_toks: Vec<str> = []
+    let empty_ts: Vec<f32> = []
+    let fb = malnote_core.segment.build_segments(empty_toks, empty_ts, 5000i64, "안녕하세요 테스트입니다", 3000i64)
+    assert fb.len() == 1u64
+    assert fb[0u64].start_ms == 5000i64 && fb[0u64].end_ms == 8000i64
+
+    assert malnote_core.segment.derive_auto_title("오늘 병원 예약. 다음주 월요일 오전 10시", "기본 제목") == "오늘 병원 예약"
+    assert malnote_core.segment.derive_auto_title("   ", "기본 제목") == "기본 제목"
+    let long_t = malnote_core.segment.derive_auto_title("이것은 아주 길어서 자동으로 잘려야 하는 음성 메모 제목 테스트입니다", "기본 제목")
+    assert long_t.ends_with("…")
+}
+
+test "export formatter and filename date parser match Kotlin tests" {
+    let created = malnote_core.time.ymd_hms_to_epoch_ms(2026i32, 12i32, 31i32, 14i32, 30i32, 0i32, 540i32) ?? 0i64
+    let note = malnote_core.search.NoteRecord {
+        id: 10i64, title: "병원 예약 통화", created_at_ms: created, duration_ms: 95000i64,
+        time_of_day: 2i32, place_label: "통화녹음",
+        transcript_text: "다음주 화요일 오전 10시에 내원하시면 됩니다.", is_imported: true
+    }
+    let segs: Vec<malnote_core.segment.TranscriptSegment> = [
+        malnote_core.segment.TranscriptSegment { start_ms: 0i64, end_ms: 4000i64, text: "안녕하세요 예약 확인합니다." },
+        malnote_core.segment.TranscriptSegment { start_ms: 65000i64, end_ms: 70000i64, text: "화요일 오전 10시입니다." }
+    ]
+    let plain = malnote_core.export.format_plain_text(note, segs, 540i32)
+    assert plain.contains("2026년 12월 31일 14:30 · 오후 · 통화녹음 · 01:35 · 불러온 파일")
+    assert plain.contains("[00:00] 안녕하세요 예약 확인합니다.")
+    assert plain.contains("[01:05] 화요일 오전 10시입니다.")
+
+    let md = malnote_core.export.format_markdown(note, segs, 540i32)
+    assert md.starts_with("# 병원 예약 통화")
+    assert md.contains("- **`00:00`** 안녕하세요 예약 확인합니다.")
+
+    assert malnote_core.export.strip_audio_extension("통화 녹음 김철수.m4a") == "통화 녹음 김철수"
+    assert malnote_core.export.strip_audio_extension("meeting.v2.mp3") == "meeting.v2"
+    assert malnote_core.export.strip_audio_extension("   ") == "불러온 음성"
+
+    let d6 = malnote_core.export.parse_date_millis_from_filename("통화 녹음 삼성병원_261231_143025.m4a", 540i32)
+    let .Some(m6) = d6 else { assert false; return }
+    let dt6 = malnote_core.time.epoch_ms_to_ymd_hms(m6, 540i32)
+    assert dt6.year == 2026i32 && dt6.month == 12i32 && dt6.day == 31i32 && dt6.hour == 14i32 && dt6.minute == 30i32
+
+    let d8 = malnote_core.export.parse_date_millis_from_filename("REC_20261105-091500.wav", 540i32)
+    let .Some(m8) = d8 else { assert false; return }
+    let dt8 = malnote_core.time.epoch_ms_to_ymd_hms(m8, 540i32)
+    assert dt8.year == 2026i32 && dt8.month == 11i32 && dt8.day == 5i32 && dt8.hour == 9i32
+
+    assert malnote_core.export.parse_date_millis_from_filename("voice_memo_final.mp3", 540i32) is .None
+    assert malnote_core.export.parse_date_millis_from_filename("call_20261399_250000.m4a", 540i32) is .None
+}
+
+test "updater semver progress and apk validation" {
+    assert malnote_core.updater.extract_semver("v2.0.0-debug") == "2.0.0"
+    assert malnote_core.updater.extract_semver("release-1.2.3") == "1.2.3"
+    assert malnote_core.updater.extract_semver("invalid") == "0.0.0"
+    assert malnote_core.updater.compare_semver("2.0.0", "1.0.0") == 1i32
+    assert malnote_core.updater.compare_semver("0.1.1", "0.1.1") == 0i32
+    assert malnote_core.updater.compare_semver("0.1.0", "0.2.0") == -1i32
+    assert malnote_core.updater.compute_rate(4096i64, 2000i64) == 2048i64
+    assert malnote_core.updater.compute_rate(1000i64, 0i64) == 0i64
+    assert malnote_core.updater.format_speed(0i64) == ""
+    assert malnote_core.updater.format_speed(512i64 * 1024i64) == "512 KB/s"
+    assert malnote_core.updater.format_progress_label(8i64 * 1048576i64, 16i64 * 1048576i64, 2i64 * 1048576i64) == "50% · 8.0 / 16.0 MB · 2.0 MB/s"
+    assert malnote_core.updater.format_progress_label(3i64 * 1048576i64, 0i64, 0i64) == "3.0 MB 내려받는 중…"
+    assert !malnote_core.updater.validate_downloaded_apk(512i64, 0i64)
+    assert !malnote_core.updater.validate_downloaded_apk(10000i64, 20000i64)
+    assert malnote_core.updater.validate_downloaded_apk(20000i64, 20000i64)
+}

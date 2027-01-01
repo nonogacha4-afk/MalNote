@@ -1,0 +1,14 @@
+Package {
+    name: "malnote_core"
+    version: "2.0.0"
+    ffi: Ffi {
+        symbols: [
+            "malnote_core_version",
+            "malnote_time_of_day_from_hour",
+            "malnote_haversine_meters",
+            "malnote_validate_apk",
+            "malnote_compute_rate",
+            "malnote_dispatch_json"
+        ]
+    }
+}

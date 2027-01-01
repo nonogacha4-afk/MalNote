@@ -1,0 +1,14 @@
+namespace malnote_core
+
+pub fn core_version() -> i32 {
+    20000
+}
+
+@export("malnote_core_version")
+pub fn export_core_version() -> i32 {
+    core_version()
+}
+
+test "core_version returns 20000" {
+    assert core_version() == 20000
+}

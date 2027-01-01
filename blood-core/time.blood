@@ -1,0 +1,193 @@
+namespace malnote_core.time
+
+@derive(Copy, Eq, Show)
+pub struct DateTimeParts {
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32
+}
+
+/// Maps hour (any integer, normalized mod 24) to TimeOfDayBucket code:
+/// 0 = 새벽 (0..5), 1 = 오전 (6..11), 2 = 오후 (12..17), 3 = 저녁 (18..23).
+pub fn time_of_day_from_hour(hour: i32) -> i32 {
+    let rem = hour % 24i32
+    let normalized = if rem < 0i32 { rem + 24i32 } else { rem }
+    if normalized <= 5i32 {
+        0i32
+    } else if normalized <= 11i32 {
+        1i32
+    } else if normalized <= 17i32 {
+        2i32
+    } else {
+        3i32
+    }
+}
+
+pub fn time_of_day_label(bucket: i32) -> str {
+    if bucket == 0i32 {
+        "새벽"
+    } else if bucket == 1i32 {
+        "오전"
+    } else if bucket == 2i32 {
+        "오후"
+    } else {
+        "저녁"
+    }
+}
+
+pub fn push_two_digits(mut out: str, val: i64) {
+    let safe = if val < 0i64 { 0i64 } else { val }
+    if safe < 10i64 {
+        out.push("0")
+    }
+    std.text.push_i64(mut out, safe)
+}
+
+/// Formats duration in milliseconds as MM:SS or H:MM:SS (clamping negative to 0).
+pub fn format_ms(ms: i64) -> str {
+    let safe = if ms < 0i64 { 0i64 } else { ms }
+    let total_sec = safe / 1000i64
+    let hours = total_sec / 3600i64
+    let minutes = (total_sec % 3600i64) / 60i64
+    let seconds = total_sec % 60i64
+    let out = ""
+    if hours > 0i64 {
+        std.text.push_i64(mut out, hours)
+        out.push(":")
+        push_two_digits(mut out, minutes)
+        out.push(":")
+        push_two_digits(mut out, seconds)
+    } else {
+        push_two_digits(mut out, minutes)
+        out.push(":")
+        push_two_digits(mut out, seconds)
+    }
+    out
+}
+
+/// Formats byte count matching StorageStatsHelper.formatStorageMb:
+/// <= 0 -> "0 MB", < 1 MiB -> "N KB" (min 1 KB), >= 1 MiB -> "X.Y MB".
+pub fn format_storage_mb(bytes: i64) -> str {
+    let safe = if bytes < 0i64 { 0i64 } else { bytes }
+    if safe == 0i64 {
+        return "0 MB"
+    }
+    if safe < 1048576i64 {
+        let kb = safe / 1024i64
+        let clamped = if kb < 1i64 { 1i64 } else { kb }
+        let out = ""
+        std.text.push_i64(mut out, clamped)
+        out.push(" KB")
+        return out
+    }
+    let mb = safe.to_f64() / 1048576.0f64
+    let out = ""
+    std.text.push_f64(mut out, mb, 1u8)
+    out.push(" MB")
+    out
+}
+
+/// Floor division by positive divisor (safe for negative dividends).
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+/// Converts Unix epoch milliseconds + fixed timezone offset (minutes) to civil date/time
+/// using Howard Hinnant's proleptic Gregorian calendar algorithm.
+pub fn epoch_ms_to_ymd_hms(epoch_ms: i64, tz_offset_min: i32) -> DateTimeParts {
+    let tz_ms = tz_offset_min.to_i64() * 60000i64
+    let local_sec = floor_div(epoch_ms + tz_ms, 1000i64)
+    let days = floor_div(local_sec, 86400i64)
+    let sec_of_day = local_sec - days * 86400i64
+
+    let z = days + 719468i64
+    let era = floor_div(z, 146097i64)
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+
+    let hour = sec_of_day / 3600i64
+    let minute = (sec_of_day % 3600i64) / 60i64
+    let second = sec_of_day % 60i64
+
+    DateTimeParts {
+        year: year.to_i32(),
+        month: m.to_i32(),
+        day: d.to_i32(),
+        hour: hour.to_i32(),
+        minute: minute.to_i32(),
+        second: second.to_i32()
+    }
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4i32 == 0i32 && year % 100i32 != 0i32) || (year % 400i32 == 0i32)
+}
+
+pub fn days_in_month(year: i32, month: i32) -> i32 {
+    if month == 2i32 {
+        if is_leap_year(year) { 29i32 } else { 28i32 }
+    } else if month == 4i32 || month == 6i32 || month == 9i32 || month == 11i32 {
+        30i32
+    } else {
+        31i32
+    }
+}
+
+/// Validates civil date/time and converts to Unix epoch ms using tz_offset_min.
+pub fn ymd_hms_to_epoch_ms(
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+    tz_offset_min: i32
+) -> Option<i64> {
+    if month < 1i32 || month > 12i32 { return .None }
+    let max_d = days_in_month(year, month)
+    if day < 1i32 || day > max_d { return .None }
+    if hour < 0i32 || hour > 23i32 { return .None }
+    if minute < 0i32 || minute > 59i32 { return .None }
+    if second < 0i32 || second > 59i32 { return .None }
+
+    let y0 = if month <= 2i32 { year.to_i64() - 1i64 } else { year.to_i64() }
+    let era = floor_div(y0, 400i64)
+    let yoe = y0 - era * 400i64
+    let m64 = month.to_i64()
+    let d64 = day.to_i64()
+    let mp = if m64 > 2i64 { m64 - 3i64 } else { m64 + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d64 - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days = era * 146097i64 + doe - 719468i64
+
+    let local_sec = days * 86400i64 + hour.to_i64() * 3600i64 + minute.to_i64() * 60i64 + second.to_i64()
+    let tz_sec = tz_offset_min.to_i64() * 60i64
+    .Some((local_sec - tz_sec) * 1000i64)
+}
+
+/// Formats epoch ms as "YYYY년 M월 D일 HH:mm".
+pub fn format_korean_datetime(epoch_ms: i64, tz_offset_min: i32) -> str {
+    let dt = epoch_ms_to_ymd_hms(epoch_ms, tz_offset_min)
+    let out = ""
+    std.text.push_i64(mut out, dt.year.to_i64())
+    out.push("년 ")
+    std.text.push_i64(mut out, dt.month.to_i64())
+    out.push("월 ")
+    std.text.push_i64(mut out, dt.day.to_i64())
+    out.push("일 ")
+    push_two_digits(mut out, dt.hour.to_i64())
+    out.push(":")
+    push_two_digits(mut out, dt.minute.to_i64())
+    out
+}

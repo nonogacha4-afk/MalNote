@@ -14,6 +14,9 @@ enum class TimeOfDayBucket(val label: String) {
 
     companion object {
         fun fromHour(hour: Int): TimeOfDayBucket {
+            com.malnote.app.bridge.BloodNativeBridge.timeOfDayFromHour(hour)?.let { code ->
+                if (code in entries.indices) return entries[code]
+            }
             val normalized = ((hour % 24) + 24) % 24
             return when (normalized) {
                 in 0..5 -> DAWN
@@ -77,6 +80,7 @@ data class NoteSearchFilter(
 
 object TimestampFormatter {
     fun formatMs(ms: Long): String {
+        com.malnote.app.bridge.BloodNativeBridge.formatMs(ms)?.let { return it }
         val totalSeconds = (ms.coerceAtLeast(0L) / 1000L)
         val hours = totalSeconds / 3600L
         val minutes = (totalSeconds % 3600L) / 60L
@@ -100,6 +104,7 @@ object StorageStatsHelper {
     private const val ONE_MB = 1024.0 * 1024.0
 
     fun formatStorageMb(bytes: Long): String {
+        com.malnote.app.bridge.BloodNativeBridge.formatStorageMb(bytes)?.let { return it }
         val safe = bytes.coerceAtLeast(0L)
         return when {
             safe == 0L -> "0 MB"

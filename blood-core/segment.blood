@@ -1,0 +1,185 @@
+namespace malnote_core.segment
+
+pub struct TranscriptSegment {
+    start_ms: i64,
+    end_ms: i64,
+    text: str
+}
+
+const PAUSE_SPLIT_SEC: f32 = 0.9f32
+const MAX_SEGMENT_CHARS: u64 = 34u64
+const MIN_CHARS_FOR_PAUSE_SPLIT: u64 = 6u64
+const DEFAULT_TAIL_MS: i64 = 1200i64
+
+fn count_chars(s: str) -> u64 {
+    let n = 0u64
+    for _c in s.chars() {
+        n = n + 1u64
+    }
+    n
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Normalizes whitespace runs to single ASCII spaces and trims ends.
+pub fn collapse_whitespace(s: str) -> str {
+    let t = s.trim()
+    let out = ""
+    let prev_ws = false
+    let n = t.len()
+    let i = 0u64
+    loop {
+        if i >= n { break }
+        let b = t.byte(i)
+        if is_ascii_ws(b) {
+            if !prev_ws {
+                out.push(" ")
+                prev_ws = true
+            }
+            i = i + 1u64
+        } else {
+            let dec = std.text.decode_char(t, i)
+            out.push_char(dec.c)
+            prev_ws = false
+            i = i + dec.len
+        }
+    }
+    out
+}
+
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+pub fn build_segments(
+    tokens: [str],
+    timestamps_sec: [f32],
+    chunk_offset_ms: i64,
+    fallback_text: str,
+    chunk_duration_ms: i64
+) -> Vec<TranscriptSegment> {
+    let out: Vec<TranscriptSegment> = []
+    if tokens.len() == 0u64 || timestamps_sec.len() == 0u64 {
+        let cleaned = fallback_text.trim()
+        if cleaned.is_empty() {
+            return out
+        }
+        let end_ms = chunk_offset_ms + max_i64(chunk_duration_ms, DEFAULT_TAIL_MS)
+        out.push(TranscriptSegment {
+            start_ms: chunk_offset_ms,
+            end_ms: end_ms,
+            text: cleaned.clone()
+        })
+        return out
+    }
+
+    let count = if tokens.len() < timestamps_sec.len() { tokens.len() } else { timestamps_sec.len() }
+    let buf = ""
+    let first_ts = max_f32(timestamps_sec[0u64], 0.0f32)
+    let seg_start_ms = chunk_offset_ms + (first_ts * 1000.0f32).to_i64()
+    let prev_end_ms = seg_start_ms
+    let prev_ts_sec = timestamps_sec[0u64]
+
+    for i in 0u64..count {
+        let raw_tok = tokens[i]
+        let ts_sec = max_f32(timestamps_sec[i], 0.0f32)
+        let ts_ms = chunk_offset_ms + (ts_sec * 1000.0f32).to_i64()
+
+        if !buf.is_empty() {
+            let gap_sec = ts_sec - prev_ts_sec
+            let buf_chars = count_chars(buf)
+            let split_pause = gap_sec >= PAUSE_SPLIT_SEC && buf_chars >= MIN_CHARS_FOR_PAUSE_SPLIT
+            let split_len = buf_chars >= MAX_SEGMENT_CHARS && raw_tok.starts_with("▁")
+            if split_pause || split_len {
+                let text = collapse_whitespace(buf)
+                if !text.is_empty() {
+                    let safe_start = max_i64(seg_start_ms, chunk_offset_ms)
+                    let safe_end = max_i64(prev_end_ms + 350i64, safe_start + 200i64)
+                    out.push(TranscriptSegment { start_ms: safe_start, end_ms: safe_end, text: text })
+                }
+                buf.clear()
+                seg_start_ms = ts_ms
+            }
+        } else {
+            seg_start_ms = ts_ms
+        }
+
+        let piece = raw_tok.replace("▁", " ")
+        buf.push(piece)
+        prev_ts_sec = ts_sec
+        prev_end_ms = ts_ms
+
+        let trimmed = raw_tok.trim()
+        if trimmed.ends_with(".") || trimmed.ends_with("?") || trimmed.ends_with("!") {
+            let text = collapse_whitespace(buf)
+            if !text.is_empty() {
+                let safe_start = max_i64(seg_start_ms, chunk_offset_ms)
+                let safe_end = max_i64(ts_ms + 450i64, safe_start + 200i64)
+                out.push(TranscriptSegment { start_ms: safe_start, end_ms: safe_end, text: text })
+            }
+            buf.clear()
+        }
+    }
+
+    let final_end = if chunk_duration_ms > 0i64 {
+        max_i64(prev_end_ms + 450i64, chunk_offset_ms + chunk_duration_ms)
+    } else {
+        prev_end_ms + 600i64
+    }
+    let tail_text = collapse_whitespace(buf)
+    if !tail_text.is_empty() {
+        let safe_start = max_i64(seg_start_ms, chunk_offset_ms)
+        let safe_end = max_i64(final_end, safe_start + 200i64)
+        out.push(TranscriptSegment { start_ms: safe_start, end_ms: safe_end, text: tail_text })
+    }
+    out
+}
+
+fn is_clause_sep(ch_u32: u32) -> bool {
+    // '.', '?', '!', '\n'
+    ch_u32 == 46u32 || ch_u32 == 63u32 || ch_u32 == 33u32 || ch_u32 == 10u32
+}
+
+pub fn derive_auto_title(transcript: str, fallback_title: str) -> str {
+    let cleaned = collapse_whitespace(transcript)
+    if cleaned.is_empty() {
+        return fallback_title.clone()
+    }
+    let first = ""
+    let found_clause = false
+    for c in cleaned.chars() {
+        let u: u32 = c
+        if is_clause_sep(u) {
+            if !first.trim().is_empty() {
+                found_clause = true
+                break
+            }
+        } else {
+            first.push_char(c)
+        }
+    }
+    let clause = if found_clause { first.trim() } else { first.trim() }
+    let n = count_chars(clause)
+    if n < 3u64 {
+        return fallback_title.clone()
+    }
+    if n <= 22u64 {
+        return clause.clone()
+    }
+    let trunc = ""
+    let taken = 0u64
+    for c in clause.chars() {
+        if taken >= 22u64 { break }
+        trunc.push_char(c)
+        taken = taken + 1u64
+    }
+    let trimmed = trunc.trim_end()
+    trimmed.push("…")
+    trimmed
+}

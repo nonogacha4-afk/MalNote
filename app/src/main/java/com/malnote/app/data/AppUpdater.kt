@@ -170,11 +170,13 @@ object AppUpdater {
     }
 
     internal fun extractSemver(raw: String): String {
+        com.malnote.app.bridge.BloodNativeBridge.extractSemver(raw)?.let { return it }
         val m = Regex("""(\d+\.\d+\.\d+)""").find(raw)
         return m?.groupValues?.get(1) ?: "0.0.0"
     }
 
     internal fun compareSemver(a: String, b: String): Int {
+        com.malnote.app.bridge.BloodNativeBridge.compareSemver(a, b)?.let { return it }
         val pa = a.split(".").mapNotNull { it.toIntOrNull() }
         val pb = b.split(".").mapNotNull { it.toIntOrNull() }
         for (i in 0 until 3) {

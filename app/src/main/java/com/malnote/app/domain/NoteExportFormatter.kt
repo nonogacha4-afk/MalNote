@@ -22,6 +22,10 @@ object NoteExportFormatter {
         segments: List<TranscriptSegment>,
         zoneId: ZoneId = ZoneId.systemDefault()
     ): String {
+        if (com.malnote.app.bridge.BloodNativeBridge.isNativeActive) {
+            val offsetMin = zoneId.rules.getOffset(Instant.ofEpochMilli(note.createdAtMillis)).totalSeconds / 60
+            com.malnote.app.bridge.BloodNativeBridge.formatPlainText(note, segments, offsetMin)?.let { return it }
+        }
         val dt = Instant.ofEpochMilli(note.createdAtMillis).atZone(zoneId).format(DISPLAY_DATE_FMT)
         val sourceLabel = if (note.source == NoteSource.IMPORTED) "불러온 파일" else "직접 녹음"
         return buildString {
@@ -45,6 +49,10 @@ object NoteExportFormatter {
         segments: List<TranscriptSegment>,
         zoneId: ZoneId = ZoneId.systemDefault()
     ): String {
+        if (com.malnote.app.bridge.BloodNativeBridge.isNativeActive) {
+            val offsetMin = zoneId.rules.getOffset(Instant.ofEpochMilli(note.createdAtMillis)).totalSeconds / 60
+            com.malnote.app.bridge.BloodNativeBridge.formatMarkdown(note, segments, offsetMin)?.let { return it }
+        }
         val dt = Instant.ofEpochMilli(note.createdAtMillis).atZone(zoneId).format(DISPLAY_DATE_FMT)
         val sourceLabel = if (note.source == NoteSource.IMPORTED) "불러온 파일" else "직접 녹음"
         return buildString {
@@ -65,6 +73,7 @@ object NoteExportFormatter {
     }
 
     fun stripAudioExtension(fileName: String): String {
+        com.malnote.app.bridge.BloodNativeBridge.stripAudioExtension(fileName)?.let { return it }
         val trimmed = fileName.trim()
         val dot = trimmed.lastIndexOf('.')
         val base = if (dot > 0) trimmed.substring(0, dot) else trimmed
@@ -75,6 +84,12 @@ object NoteExportFormatter {
         fileName: String,
         zoneId: ZoneId = ZoneId.systemDefault()
     ): Long? {
+        if (com.malnote.app.bridge.BloodNativeBridge.isNativeActive) {
+            val offsetMin = zoneId.rules.getOffset(Instant.now()).totalSeconds / 60
+            com.malnote.app.bridge.BloodNativeBridge.parseDateMillisFromFileName(fileName, offsetMin)?.let { (_, ms) ->
+                return ms
+            }
+        }
         REGEX_8_DIGIT.find(fileName)?.let { m ->
             val (y, mo, d, h, mi, s) = m.destructured
             return toEpochSafely(y.toInt(), mo.toInt(), d.toInt(), h.toInt(), mi.toInt(), s.toInt(), zoneId)

@@ -50,11 +50,16 @@ object NoteSearchEngine {
         return true
     }
 
-    fun filterAndSort(notes: List<VoiceNote>, filter: NoteSearchFilter): List<VoiceNote> =
-        notes.asSequence()
+    fun filterAndSort(notes: List<VoiceNote>, filter: NoteSearchFilter): List<VoiceNote> {
+        com.malnote.app.bridge.BloodNativeBridge.filterNoteIds(notes, filter)?.let { ids ->
+            val byId = notes.associateBy { it.id }
+            return ids.mapNotNull { byId[it] }
+        }
+        return notes.asSequence()
             .filter { matches(it, filter) }
             .sortedByDescending { it.createdAtMillis }
             .toList()
+    }
 
     fun computeDayCounts(
         notes: List<VoiceNote>,
@@ -62,6 +67,10 @@ object NoteSearchEngine {
         month: Int,
         zoneId: ZoneId = ZoneId.systemDefault()
     ): Map<Int, Int> {
+        if (notes.isNotEmpty() && com.malnote.app.bridge.BloodNativeBridge.isNativeActive) {
+            val offsetMin = zoneId.rules.getOffset(Instant.ofEpochMilli(notes.first().createdAtMillis)).totalSeconds / 60
+            com.malnote.app.bridge.BloodNativeBridge.computeDayCounts(notes, year, month, offsetMin)?.let { return it }
+        }
         val counts = mutableMapOf<Int, Int>()
         for (note in notes) {
             val date = Instant.ofEpochMilli(note.createdAtMillis).atZone(zoneId).toLocalDate()
@@ -72,8 +81,9 @@ object NoteSearchEngine {
         return counts
     }
 
-    fun summarizePlaces(notes: List<VoiceNote>): List<PlaceSummary> =
-        notes.groupBy { it.placeLabel.ifBlank { "장소 미지정" } }
+    fun summarizePlaces(notes: List<VoiceNote>): List<PlaceSummary> {
+        com.malnote.app.bridge.BloodNativeBridge.summarizePlaces(notes)?.let { return it }
+        return notes.groupBy { it.placeLabel.ifBlank { "장소 미지정" } }
             .map { (label, group) ->
                 PlaceSummary(
                     placeLabel = label,
@@ -82,8 +92,10 @@ object NoteSearchEngine {
                 )
             }
             .sortedWith(compareByDescending<PlaceSummary> { it.noteCount }.thenByDescending { it.latestMillis })
+    }
 
     fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        com.malnote.app.bridge.BloodNativeBridge.haversineMeters(lat1, lon1, lat2, lon2)?.let { return it }
         val dLat = Math.toRadians(lat2 - lat1)
         val dLon = Math.toRadians(lon2 - lon1)
         val rLat1 = Math.toRadians(lat1)
@@ -97,6 +109,9 @@ object NoteSearchEngine {
         longitude: Double,
         aliases: List<PlaceAlias>
     ): PlaceAlias? {
+        com.malnote.app.bridge.BloodNativeBridge.matchPlaceAliasIndex(latitude, longitude, aliases)?.let { (_, idx) ->
+            return idx?.let { aliases.getOrNull(it) }
+        }
         return aliases
             .mapNotNull { alias ->
                 val dist = haversineMeters(latitude, longitude, alias.latitude, alias.longitude)

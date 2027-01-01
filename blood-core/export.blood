@@ -1,0 +1,195 @@
+namespace malnote_core.export
+
+pub fn strip_audio_extension(file_name: str) -> str {
+    let trimmed = file_name.trim()
+    let last_dot: Option<u64> = .None
+    for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) == 46u8 {
+            last_dot = .Some(i)
+        }
+    }
+    let base = match last_dot {
+        .Some(dot) if dot > 0u64 => {
+            let v: view str = trimmed[0u64..dot]
+            v.to_owned()
+        },
+        _ => trimmed.clone()
+    }
+    if base.trim().is_empty() {
+        "불러온 음성"
+    } else {
+        base
+    }
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn parse_digits(s: str, start: u64, count: u64) -> i32 {
+    let val = 0i32
+    for i in 0u64..count {
+        val = val * 10i32 + (s.byte(start + i) - 48u8).to_i32()
+    }
+    val
+}
+
+fn all_digits(s: str, start: u64, count: u64) -> bool {
+    if start + count > s.len() { return false }
+    for i in 0u64..count {
+        if !is_digit(s.byte(start + i)) { return false }
+    }
+    true
+}
+
+/// Parses Korean recording filename timestamps:
+/// 1) 20YYMMDD[_-]HHMMSS
+/// 2) 20YY-MM-DD[-_ ]HH-MM-SS
+/// 3) (?<!\d)YYMMDD_HHMMSS(?!\d)
+pub fn parse_date_millis_from_filename(file_name: str, tz_offset_min: i32) -> Option<i64> {
+    let n = file_name.len()
+    // 1) 20YYYYMMDD[_-]HHMMSS (len 15)
+    if n >= 15u64 {
+        for i in 0u64..=(n - 15u64) {
+            let sep = file_name.byte(i + 8u64)
+            if (sep == 95u8 || sep == 45u8) &&
+               file_name.byte(i) == 50u8 &&
+               file_name.byte(i + 1u64) == 48u8 &&
+               all_digits(file_name, i, 8u64) &&
+               all_digits(file_name, i + 9u64, 6u64) {
+                let y = parse_digits(file_name, i, 4u64)
+                let mo = parse_digits(file_name, i + 4u64, 2u64)
+                let d = parse_digits(file_name, i + 6u64, 2u64)
+                let h = parse_digits(file_name, i + 9u64, 2u64)
+                let mi = parse_digits(file_name, i + 11u64, 2u64)
+                let sec = parse_digits(file_name, i + 13u64, 2u64)
+                return malnote_core.time.ymd_hms_to_epoch_ms(y, mo, d, h, mi, sec, tz_offset_min)
+            }
+        }
+    }
+    // 2) 20YY-MM-DD[-_ ]HH-MM-SS (len 19)
+    if n >= 19u64 {
+        for i in 0u64..=(n - 19u64) {
+            let mid = file_name.byte(i + 10u64)
+            if file_name.byte(i) == 50u8 &&
+               file_name.byte(i + 1u64) == 48u8 &&
+               file_name.byte(i + 4u64) == 45u8 &&
+               file_name.byte(i + 7u64) == 45u8 &&
+               (mid == 45u8 || mid == 95u8 || mid == 32u8) &&
+               file_name.byte(i + 13u64) == 45u8 &&
+               file_name.byte(i + 16u64) == 45u8 &&
+               all_digits(file_name, i, 4u64) &&
+               all_digits(file_name, i + 5u64, 2u64) &&
+               all_digits(file_name, i + 8u64, 2u64) &&
+               all_digits(file_name, i + 11u64, 2u64) &&
+               all_digits(file_name, i + 14u64, 2u64) &&
+               all_digits(file_name, i + 17u64, 2u64) {
+                let y = parse_digits(file_name, i, 4u64)
+                let mo = parse_digits(file_name, i + 5u64, 2u64)
+                let d = parse_digits(file_name, i + 8u64, 2u64)
+                let h = parse_digits(file_name, i + 11u64, 2u64)
+                let mi = parse_digits(file_name, i + 14u64, 2u64)
+                let sec = parse_digits(file_name, i + 17u64, 2u64)
+                return malnote_core.time.ymd_hms_to_epoch_ms(y, mo, d, h, mi, sec, tz_offset_min)
+            }
+        }
+    }
+    // 3) (?<!\d)YYMMDD_HHMMSS(?!\d) (len 13)
+    if n >= 13u64 {
+        for i in 0u64..=(n - 13u64) {
+            let prev_digit = if i > 0u64 { is_digit(file_name.byte(i - 1u64)) } else { false }
+            let next_digit = if i + 13u64 < n { is_digit(file_name.byte(i + 13u64)) } else { false }
+            if !prev_digit && !next_digit &&
+               file_name.byte(i + 6u64) == 95u8 &&
+               all_digits(file_name, i, 6u64) &&
+               all_digits(file_name, i + 7u64, 6u64) {
+                let y = 2000i32 + parse_digits(file_name, i, 2u64)
+                let mo = parse_digits(file_name, i + 2u64, 2u64)
+                let d = parse_digits(file_name, i + 4u64, 2u64)
+                let h = parse_digits(file_name, i + 7u64, 2u64)
+                let mi = parse_digits(file_name, i + 9u64, 2u64)
+                let sec = parse_digits(file_name, i + 11u64, 2u64)
+                return malnote_core.time.ymd_hms_to_epoch_ms(y, mo, d, h, mi, sec, tz_offset_min)
+            }
+        }
+    }
+    .None
+}
+
+fn meta_line(note: malnote_core.search.NoteRecord, tz_offset_min: i32) -> str {
+    let dt = malnote_core.time.format_korean_datetime(note.created_at_ms, tz_offset_min)
+    let tod = malnote_core.time.time_of_day_label(note.time_of_day)
+    let dur = malnote_core.time.format_ms(note.duration_ms)
+    let src = if note.is_imported { "불러온 파일" } else { "직접 녹음" }
+    let out = ""
+    out.push(dt)
+    out.push(" · ")
+    out.push(tod)
+    out.push(" · ")
+    out.push(note.place_label)
+    out.push(" · ")
+    out.push(dur)
+    out.push(" · ")
+    out.push(src)
+    out
+}
+
+pub fn format_plain_text(
+    note: malnote_core.search.NoteRecord,
+    segments: [malnote_core.segment.TranscriptSegment],
+    tz_offset_min: i32
+) -> str {
+    let out = ""
+    out.push(note.title)
+    out.push("\n")
+    out.push(meta_line(note, tz_offset_min))
+    out.push("\n\n")
+    let wrote_any = false
+    for i in 0u64..segments.len() {
+        let txt = segments[i].text.trim()
+        if !txt.is_empty() {
+            if wrote_any { out.push("\n") }
+            out.push("[")
+            out.push(malnote_core.time.format_ms(segments[i].start_ms))
+            out.push("] ")
+            out.push(txt)
+            wrote_any = true
+        }
+    }
+    if !wrote_any {
+        out.push(note.transcript_text.trim())
+    }
+    out.trim_end()
+}
+
+pub fn format_markdown(
+    note: malnote_core.search.NoteRecord,
+    segments: [malnote_core.segment.TranscriptSegment],
+    tz_offset_min: i32
+) -> str {
+    let out = ""
+    out.push("# ")
+    out.push(note.title)
+    out.push("\n\n> ")
+    out.push(meta_line(note, tz_offset_min))
+    out.push("\n\n")
+    let wrote_any = false
+    for i in 0u64..segments.len() {
+        let txt = segments[i].text.trim()
+        if !txt.is_empty() {
+            if wrote_any { out.push("\n") }
+            out.push("- **`")
+            out.push(malnote_core.time.format_ms(segments[i].start_ms))
+            out.push("`** ")
+            out.push(txt)
+            wrote_any = true
+        }
+    }
+    if !wrote_any {
+        let fallback = note.transcript_text.trim()
+        if !fallback.is_empty() {
+            out.push(fallback)
+        }
+    }
+    out.trim_end()
+}

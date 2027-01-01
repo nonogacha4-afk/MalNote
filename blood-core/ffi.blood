@@ -1,0 +1,376 @@
+namespace malnote_core.ffi
+
+// Direct C-ABI scalar exports
+@export("malnote_time_of_day_from_hour")
+pub fn export_time_of_day_from_hour(hour: i32) -> i32 {
+    malnote_core.time.time_of_day_from_hour(hour)
+}
+
+@export("malnote_haversine_meters")
+pub fn export_haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    malnote_core.geo.haversine_meters(lat1, lon1, lat2, lon2)
+}
+
+@export("malnote_validate_apk")
+pub fn export_validate_apk(actual_bytes: i64, expected_bytes: i64) -> i32 {
+    if malnote_core.updater.validate_downloaded_apk(actual_bytes, expected_bytes) {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+@export("malnote_compute_rate")
+pub fn export_compute_rate(downloaded_bytes: i64, elapsed_ms: i64) -> i64 {
+    malnote_core.updater.compute_rate(downloaded_bytes, elapsed_ms)
+}
+
+// JSON helpers
+fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+fn parse_note_cursor(c: std.json.Cursor) -> malnote_core.search.NoteRecord fails { std.json.Bad } {
+    let id = c.i64_or("id", 0i64)?
+    let title = c.str_or("title", "")?
+    let created_at_ms = c.i64_or("createdAtMillis", 0i64)?
+    let duration_ms = c.i64_or("durationMs", 0i64)?
+    let time_of_day = c.i64_or("timeOfDay", 0i64)?.to_i32()
+    let place_label = c.str_or("placeLabel", "")?
+    let transcript_text = c.str_or("transcriptText", "")?
+    let is_imported = c.bool_or("isImported", false)?
+    malnote_core.search.NoteRecord {
+        id: id,
+        title: title,
+        created_at_ms: created_at_ms,
+        duration_ms: duration_ms,
+        time_of_day: time_of_day,
+        place_label: place_label,
+        transcript_text: transcript_text,
+        is_imported: is_imported
+    }
+}
+
+fn parse_notes_array(c: std.json.Cursor, key: str) -> Vec<malnote_core.search.NoteRecord> fails { std.json.Bad } {
+    let out: Vec<malnote_core.search.NoteRecord> = []
+    let arr_opt = c.opt_field(key)?
+    let .Some(arr) = arr_opt else { return out }
+    loop (cur: std.json.Cursor = arr) {
+        let next = cur.next_elem()?
+        match next {
+            .Some(elem) => {
+                out.push(parse_note_cursor(elem)?)
+                continue(cur)
+            },
+            .None => break
+        }
+    }
+    out
+}
+
+fn parse_segments_array(c: std.json.Cursor, key: str) -> Vec<malnote_core.segment.TranscriptSegment> fails { std.json.Bad } {
+    let out: Vec<malnote_core.segment.TranscriptSegment> = []
+    let arr_opt = c.opt_field(key)?
+    let .Some(arr) = arr_opt else { return out }
+    loop (cur: std.json.Cursor = arr) {
+        let next = cur.next_elem()?
+        match next {
+            .Some(elem) => {
+                let start_ms = elem.i64_or("startMs", 0i64)?
+                let end_ms = elem.i64_or("endMs", 0i64)?
+                let text = elem.str_or("text", "")?
+                out.push(malnote_core.segment.TranscriptSegment {
+                    start_ms: start_ms,
+                    end_ms: end_ms,
+                    text: text
+                })
+                continue(cur)
+            },
+            .None => break
+        }
+    }
+    out
+}
+
+fn parse_aliases_array(c: std.json.Cursor, key: str) -> Vec<malnote_core.geo.PlaceAlias> fails { std.json.Bad } {
+    let out: Vec<malnote_core.geo.PlaceAlias> = []
+    let arr_opt = c.opt_field(key)?
+    let .Some(arr) = arr_opt else { return out }
+    loop (cur: std.json.Cursor = arr) {
+        let next = cur.next_elem()?
+        match next {
+            .Some(elem) => {
+                let id = elem.i64_or("id", 0i64)?
+                let label = elem.str_or("label", "")?
+                let lat = elem.f64_or("latitude", 0.0f64)?
+                let lon = elem.f64_or("longitude", 0.0f64)?
+                let rad = elem.f64_or("radiusMeters", 150.0f64)?
+                out.push(malnote_core.geo.PlaceAlias {
+                    id: id,
+                    label: label,
+                    latitude: lat,
+                    longitude: lon,
+                    radius_meters: rad
+                })
+                continue(cur)
+            },
+            .None => break
+        }
+    }
+    out
+}
+
+fn parse_str_array(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let arr_opt = c.opt_field(key)?
+    let .Some(arr) = arr_opt else { return out }
+    loop (cur: std.json.Cursor = arr) {
+        let next = cur.next_elem()?
+        match next {
+            .Some(elem) => {
+                out.push(elem.as_str()?)
+                continue(cur)
+            },
+            .None => break
+        }
+    }
+    out
+}
+
+fn parse_f32_array(c: std.json.Cursor, key: str) -> Vec<f32> fails { std.json.Bad } {
+    let out: Vec<f32> = []
+    let arr_opt = c.opt_field(key)?
+    let .Some(arr) = arr_opt else { return out }
+    loop (cur: std.json.Cursor = arr) {
+        let next = cur.next_elem()?
+        match next {
+            .Some(elem) => {
+                out.push(elem.as_f64()?.to_f32())
+                continue(cur)
+            },
+            .None => break
+        }
+    }
+    out
+}
+
+pub fn dispatch_json_bytes(req: [u8]) -> Option<std.bytes.Bytes> {
+    let res: Option<Option<std.bytes.Bytes>> = try dispatch_json_inner(req)
+    match res {
+        .Some(inner) => inner,
+        .None => .None
+    }
+}
+
+fn dispatch_json_inner(req: [u8]) -> Option<std.bytes.Bytes> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(req)
+    let op = root.field("op")?.as_str()?
+    let out = std.bytes.Bytes.new()
+
+    if op == "format_ms" {
+        let ms = root.i64_or("ms", 0i64)?
+        out.push_str("{\"text\":")
+        push_json_str(mut out, malnote_core.time.format_ms(ms))
+        out.push_str("}")
+        return .Some(out)
+    }
+    if op == "format_storage_mb" {
+        let bytes = root.i64_or("bytes", 0i64)?
+        out.push_str("{\"text\":")
+        push_json_str(mut out, malnote_core.time.format_storage_mb(bytes))
+        out.push_str("}")
+        return .Some(out)
+    }
+    if op == "extract_semver" {
+        let raw = root.str_or("raw", "")?
+        out.push_str("{\"version\":")
+        push_json_str(mut out, malnote_core.updater.extract_semver(raw))
+        out.push_str("}")
+        return .Some(out)
+    }
+    if op == "compare_semver" {
+        let a = root.str_or("a", "0.0.0")?
+        let b = root.str_or("b", "0.0.0")?
+        let cmp = malnote_core.updater.compare_semver(a, b)
+        out.push_str("{\"cmp\":")
+        out.push_i64(cmp.to_i64())
+        out.push_str("}")
+        return .Some(out)
+    }
+    if op == "format_progress_label" {
+        let downloaded = root.i64_or("downloaded", 0i64)?
+        let total = root.i64_or("total", 0i64)?
+        let rate = root.i64_or("rate", 0i64)?
+        out.push_str("{\"text\":")
+        push_json_str(mut out, malnote_core.updater.format_progress_label(downloaded, total, rate))
+        out.push_str("}")
+        return .Some(out)
+    }
+    if op == "strip_audio_extension" {
+        let file_name = root.str_or("fileName", "")?
+        out.push_str("{\"name\":")
+        push_json_str(mut out, malnote_core.export.strip_audio_extension(file_name))
+        out.push_str("}")
+        return .Some(out)
+    }
+    if op == "parse_filename_date" {
+        let file_name = root.str_or("fileName", "")?
+        let tz = root.i64_or("tzOffsetMin", 540i64)?.to_i32()
+        let parsed = malnote_core.export.parse_date_millis_from_filename(file_name, tz)
+        out.push_str("{\"millis\":")
+        match parsed {
+            .Some(ms) => out.push_i64(ms),
+            .None => out.push_str("null")
+        }
+        out.push_str("}")
+        return .Some(out)
+    }
+    if op == "derive_auto_title" {
+        let transcript = root.str_or("transcript", "")?
+        let fallback = root.str_or("fallback", "")?
+        out.push_str("{\"title\":")
+        push_json_str(mut out, malnote_core.segment.derive_auto_title(transcript, fallback))
+        out.push_str("}")
+        return .Some(out)
+    }
+    if op == "build_segments" {
+        let tokens = parse_str_array(root, "tokens")?
+        let timestamps = parse_f32_array(root, "timestamps")?
+        let offset_ms = root.i64_or("chunkOffsetMs", 0i64)?
+        let fallback = root.str_or("fallbackText", "")?
+        let duration_ms = root.i64_or("chunkDurationMs", 0i64)?
+        let segs = malnote_core.segment.build_segments(tokens, timestamps, offset_ms, fallback, duration_ms)
+        out.push_str("{\"segments\":[")
+        for i in 0u64..segs.len() {
+            if i > 0u64 { out.push_str(",") }
+            let s = segs[i]
+            out.push_str("{\"startMs\":")
+            out.push_i64(s.start_ms)
+            out.push_str(",\"endMs\":")
+            out.push_i64(s.end_ms)
+            out.push_str(",\"text\":")
+            push_json_str(mut out, s.text)
+            out.push_str("}")
+        }
+        out.push_str("]}")
+        return .Some(out)
+    }
+    if op == "format_plain_text" {
+        let note = parse_note_cursor(root.field("note")?)?
+        let segs = parse_segments_array(root, "segments")?
+        let tz = root.i64_or("tzOffsetMin", 540i64)?.to_i32()
+        out.push_str("{\"text\":")
+        push_json_str(mut out, malnote_core.export.format_plain_text(note, segs, tz))
+        out.push_str("}")
+        return .Some(out)
+    }
+    if op == "format_markdown" {
+        let note = parse_note_cursor(root.field("note")?)?
+        let segs = parse_segments_array(root, "segments")?
+        let tz = root.i64_or("tzOffsetMin", 540i64)?.to_i32()
+        out.push_str("{\"text\":")
+        push_json_str(mut out, malnote_core.export.format_markdown(note, segs, tz))
+        out.push_str("}")
+        return .Some(out)
+    }
+    if op == "match_place_alias" {
+        let lat = root.f64_or("lat", 0.0f64)?
+        let lon = root.f64_or("lon", 0.0f64)?
+        let aliases = parse_aliases_array(root, "aliases")?
+        let hit = malnote_core.geo.match_place_alias_index(lat, lon, aliases)
+        out.push_str("{\"index\":")
+        match hit {
+            .Some(idx) => out.push_u64(idx),
+            .None => out.push_str("null")
+        }
+        out.push_str("}")
+        return .Some(out)
+    }
+    if op == "filter_notes" {
+        let notes = parse_notes_array(root, "notes")?
+        let f_opt = root.opt_field("filter")?
+        let filter = match f_opt {
+            .Some(fc) => {
+                let tod_opt = fc.opt_i64("timeOfDay")?
+                let tod_i32: Option<i32> = match tod_opt {
+                    .Some(v) => .Some(v.to_i32()),
+                    .None => .None
+                }
+                malnote_core.search.SearchFilter {
+                    query: fc.str_or("query", "")?,
+                    start_date_ms: fc.opt_i64("startDateMillis")?,
+                    end_date_ms: fc.opt_i64("endDateMillis")?,
+                    place_label: fc.opt_str("placeLabel")?,
+                    time_of_day: tod_i32
+                }
+            },
+            .None => malnote_core.search.SearchFilter {}
+        }
+        let ids = malnote_core.search.filter_and_sort_ids(notes, filter)
+        out.push_str("{\"ids\":[")
+        for i in 0u64..ids.len() {
+            if i > 0u64 { out.push_str(",") }
+            out.push_i64(ids[i])
+        }
+        out.push_str("]}")
+        return .Some(out)
+    }
+    if op == "compute_day_counts" {
+        let notes = parse_notes_array(root, "notes")?
+        let year = root.i64_or("year", 2026i64)?.to_i32()
+        let month = root.i64_or("month", 1i64)?.to_i32()
+        let tz = root.i64_or("tzOffsetMin", 540i64)?.to_i32()
+        let counts = malnote_core.search.compute_day_counts(notes, year, month, tz)
+        out.push_str("{\"counts\":{")
+        for i in 0u64..counts.len() {
+            if i > 0u64 { out.push_str(",") }
+            out.push_str("\"")
+            out.push_i64(counts[i].day.to_i64())
+            out.push_str("\":")
+            out.push_i64(counts[i].count.to_i64())
+        }
+        out.push_str("}}")
+        return .Some(out)
+    }
+    if op == "summarize_places" {
+        let notes = parse_notes_array(root, "notes")?
+        let places = malnote_core.search.summarize_places(notes)
+        out.push_str("{\"places\":[")
+        for i in 0u64..places.len() {
+            if i > 0u64 { out.push_str(",") }
+            let p = places[i]
+            out.push_str("{\"placeLabel\":")
+            push_json_str(mut out, p.place_label)
+            out.push_str(",\"noteCount\":")
+            out.push_i64(p.note_count.to_i64())
+            out.push_str(",\"latestMillis\":")
+            out.push_i64(p.latest_ms)
+            out.push_str("}")
+        }
+        out.push_str("]}")
+        return .Some(out)
+    }
+
+    .None
+}
+
+/// Caller-allocated JSON RPC entry point:
+/// - Returns >= 0: UTF-8 response byte length written to `out`.
+/// - Returns < -1: buffer too small; required capacity is `-ret` bytes.
+/// - Returns -1: malformed JSON or unknown `op`.
+@export("malnote_dispatch_json")
+pub fn export_dispatch_json(req: [u8], mut out: [u8]) -> i32 {
+    let maybe = dispatch_json_bytes(req)
+    let .Some(resp) = maybe else { return -1i32 }
+    let needed = resp.len()
+    if needed > 2147483640u64 {
+        return -1i32
+    }
+    if out.len() < needed {
+        return 0i32 - needed.to_i32()
+    }
+    for i in 0u64..needed {
+        out[i] = resp.byte(i)
+    }
+    needed.to_i32()
+}

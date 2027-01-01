@@ -1,0 +1,223 @@
+namespace malnote_core.search
+
+pub struct NoteRecord {
+    id: i64,
+    title: str,
+    created_at_ms: i64,
+    duration_ms: i64,
+    time_of_day: i32,
+    place_label: str,
+    transcript_text: str,
+    is_imported: bool = false
+}
+
+pub struct SearchFilter {
+    query: str = "",
+    start_date_ms: Option<i64> = .None,
+    end_date_ms: Option<i64> = .None,
+    place_label: Option<str> = .None,
+    time_of_day: Option<i32> = .None
+}
+
+pub struct DayCount {
+    day: i32,
+    count: i32
+}
+
+pub struct PlaceSummary {
+    place_label: str,
+    note_count: i32,
+    latest_ms: i64
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// Splits string on ASCII whitespace, dropping empty tokens.
+fn split_ws_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    let in_tok = false
+    let n = s.len()
+    for i in 0u64..n {
+        let ws = is_ascii_ws(s.byte(i))
+        if ws {
+            if in_tok {
+                let piece: view str = s[start..i]
+                out.push(piece.to_owned())
+                in_tok = false
+            }
+        } else if !in_tok {
+            start = i
+            in_tok = true
+        }
+    }
+    if in_tok {
+        let piece: view str = s[start..n]
+        out.push(piece.to_owned())
+    }
+    out
+}
+
+pub fn matches(note: NoteRecord, filter: SearchFilter) -> bool {
+    if filter.start_date_ms is .Some(s) {
+        if note.created_at_ms < s { return false }
+    }
+    if filter.end_date_ms is .Some(e) {
+        if note.created_at_ms > e { return false }
+    }
+    if filter.place_label is .Some(p) {
+        let pt = p.trim()
+        if !pt.is_empty() {
+            if !std.text.eq_ignore_ascii_case(note.place_label, pt) {
+                return false
+            }
+        }
+    }
+    if filter.time_of_day is .Some(tod) {
+        if note.time_of_day != tod { return false }
+    }
+    let trimmed = filter.query.trim()
+    if !trimmed.is_empty() {
+        let tokens = split_ws_tokens(trimmed)
+        let hay = ""
+        hay.push(note.title)
+        hay.push(" ")
+        hay.push(note.transcript_text)
+        hay.push(" ")
+        hay.push(note.place_label)
+        hay.push(" ")
+        hay.push(malnote_core.time.time_of_day_label(note.time_of_day))
+        let hay_low = std.text.ascii_lower_str(hay)
+        for tok in tokens {
+            let tok_low = std.text.ascii_lower_str(tok)
+            if !hay_low.contains(tok_low) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns matching note IDs sorted by created_at_ms descending.
+pub fn filter_and_sort_ids(notes: [NoteRecord], filter: SearchFilter) -> Vec<i64> {
+    let idxs: Vec<u64> = []
+    for i in 0u64..notes.len() {
+        if matches(notes[i], filter) {
+            idxs.push(i)
+        }
+    }
+    // Insertion sort descending by created_at_ms (stable & zero extra clone)
+    let len = idxs.len()
+    for i in 1u64..len {
+        let key_idx = idxs[i]
+        let key_ms = notes[key_idx].created_at_ms
+        loop (j: u64 = i) {
+            if j == 0u64 {
+                idxs[0u64] = key_idx
+                break
+            }
+            let prev_idx = idxs[j - 1u64]
+            if notes[prev_idx].created_at_ms < key_ms {
+                idxs[j] = prev_idx
+                continue(j - 1u64)
+            }
+            idxs[j] = key_idx
+            break
+        }
+    }
+    let out: Vec<i64> = []
+    for idx in idxs {
+        out.push(notes[idx].id)
+    }
+    out
+}
+
+pub fn compute_day_counts(
+    notes: [NoteRecord],
+    year: i32,
+    month: i32,
+    tz_offset_min: i32
+) -> Vec<DayCount> {
+    let counts: [i32; 32] = [0i32; 32]
+    for i in 0u64..notes.len() {
+        let dt = malnote_core.time.epoch_ms_to_ymd_hms(notes[i].created_at_ms, tz_offset_min)
+        if dt.year == year && dt.month == month && dt.day >= 1i32 && dt.day <= 31i32 {
+            let d = dt.day.to_u64()
+            counts[d] = counts[d] + 1i32
+        }
+    }
+    let out: Vec<DayCount> = []
+    for d in 1u64..=31u64 {
+        if counts[d] > 0i32 {
+            out.push(DayCount { day: d.to_i32(), count: counts[d] })
+        }
+    }
+    out
+}
+
+pub fn summarize_places(notes: [NoteRecord]) -> Vec<PlaceSummary> {
+    let groups: Vec<PlaceSummary> = []
+    for i in 0u64..notes.len() {
+        let raw_label = notes[i].place_label
+        let label = if raw_label.trim().is_empty() {
+            "장소 미지정"
+        } else {
+            raw_label.clone()
+        }
+        let found: Option<u64> = .None
+        for g in 0u64..groups.len() {
+            if groups[g].place_label == label {
+                found = .Some(g)
+                break
+            }
+        }
+        match found {
+            .Some(g) => {
+                let prev = groups[g]
+                let latest = if notes[i].created_at_ms > prev.latest_ms {
+                    notes[i].created_at_ms
+                } else {
+                    prev.latest_ms
+                }
+                groups[g] = PlaceSummary {
+                    place_label: prev.place_label.clone(),
+                    note_count: prev.note_count + 1i32,
+                    latest_ms: latest
+                }
+            },
+            .None => {
+                groups.push(PlaceSummary {
+                    place_label: label,
+                    note_count: 1i32,
+                    latest_ms: notes[i].created_at_ms
+                })
+            }
+        }
+    }
+    // Sort by note_count DESC, then latest_ms DESC
+    let n = groups.len()
+    for i in 1u64..n {
+        loop (j: u64 = i) {
+            if j == 0u64 { break }
+            let a = groups[j - 1u64]
+            let b = groups[j]
+            let swap = if a.note_count < b.note_count {
+                true
+            } else if a.note_count == b.note_count {
+                a.latest_ms < b.latest_ms
+            } else {
+                false
+            }
+            if swap {
+                let tmp = groups[j - 1u64].clone()
+                groups[j - 1u64] = groups[j].clone()
+                groups[j] = tmp
+                continue(j - 1u64)
+            }
+            break
+        }
+    }
+    groups
+}

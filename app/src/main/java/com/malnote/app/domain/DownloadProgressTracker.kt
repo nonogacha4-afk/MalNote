@@ -29,6 +29,7 @@ object DownloadProgressTracker {
     private const val MIN_VALID_APK_BYTES = 1024L
 
     fun computeRate(downloadedBytes: Long, elapsedMs: Long): Long {
+        com.malnote.app.bridge.BloodNativeBridge.computeRate(downloadedBytes, elapsedMs)?.let { return it }
         if (elapsedMs <= 0L || downloadedBytes <= 0L) return 0L
         return (downloadedBytes * 1000L) / elapsedMs
     }
@@ -48,6 +49,9 @@ object DownloadProgressTracker {
     }
 
     fun formatProgressLabel(snapshot: DownloadProgressSnapshot): String {
+        com.malnote.app.bridge.BloodNativeBridge
+            .formatProgressLabel(snapshot.downloadedBytes, snapshot.totalBytes, snapshot.bytesPerSecond)
+            ?.let { return it }
         val speed = formatSpeed(snapshot.bytesPerSecond)
         val base = if (snapshot.totalBytes > 0L) {
             val pct = (snapshot.fraction * 100f).roundToInt()
@@ -59,6 +63,7 @@ object DownloadProgressTracker {
     }
 
     fun validateDownloadedApk(actualBytes: Long, expectedBytes: Long): Boolean {
+        com.malnote.app.bridge.BloodNativeBridge.validateDownloadedApk(actualBytes, expectedBytes)?.let { return it }
         if (actualBytes < MIN_VALID_APK_BYTES) return false
         if (expectedBytes > 0L && actualBytes < expectedBytes) return false
         return true

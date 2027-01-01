@@ -669,6 +669,37 @@ private fun MalNoteSettingsSheet(
                 }
             }
 
+            // Core engine status badge (Blood native core indicator)
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = colors.canvas,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "코어 엔진",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.inkSecondary
+                    )
+                    Text(
+                        text = com.malnote.app.bridge.BloodNativeBridge.engineDescription,
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                        color = if (com.malnote.app.bridge.BloodNativeBridge.isNativeActive) {
+                            colors.accentInteractive
+                        } else {
+                            colors.inkPrimary
+                        },
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
             // Screen theme selector (Apple segmented capsule)
             Surface(
                 shape = RoundedCornerShape(18.dp),

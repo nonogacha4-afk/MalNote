@@ -72,7 +72,7 @@ $ticketsIndex = Get-DriveFolderIndex $folders.tickets
 Start-Sleep -Milliseconds 800
 
 # Root docs
-foreach ($doc in @("DESIGN.md", "GLOSSARY.md", "SPEC.md", "CODEBASE_MAP.md")) {
+foreach ($doc in @("DESIGN.md", "GLOSSARY.md", "SPEC.md", "SPEC-BLOOD.md", "CODEBASE_MAP.md")) {
     $full = Join-Path $ProjectRoot $doc
     if (Test-Path $full) {
         Sync-FileToDrive -LocalPath $full -ParentFolderId $folders.malNote -ExistingMap $malNoteIndex

@@ -18,6 +18,9 @@ object TranscriptSegmentBuilder {
         fallbackText: String = "",
         chunkDurationMs: Long = 0L
     ): List<TranscriptSegment> {
+        com.malnote.app.bridge.BloodNativeBridge
+            .buildSegments(tokens, timestampsSec, chunkOffsetMs, fallbackText, chunkDurationMs)
+            ?.let { return it }
         if (tokens.isEmpty() || timestampsSec.isEmpty()) {
             val cleaned = fallbackText.trim()
             if (cleaned.isEmpty()) return emptyList()
@@ -81,6 +84,7 @@ object TranscriptSegmentBuilder {
     }
 
     fun deriveAutoTitle(transcript: String, fallbackTitle: String): String {
+        com.malnote.app.bridge.BloodNativeBridge.deriveAutoTitle(transcript, fallbackTitle)?.let { return it }
         val cleaned = transcript.trim().replace(Regex("\\s+"), " ")
         if (cleaned.isEmpty()) return fallbackTitle
         val firstClause = cleaned.split(Regex("[.?!\\n]"))

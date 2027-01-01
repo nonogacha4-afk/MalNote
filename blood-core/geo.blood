@@ -1,0 +1,48 @@
+namespace malnote_core.geo
+
+pub struct PlaceAlias {
+    id: i64,
+    label: str,
+    latitude: f64,
+    longitude: f64,
+    radius_meters: f64 = 150.0f64
+}
+
+pub const EARTH_RADIUS_METERS: f64 = 6371000.0f64
+
+pub fn to_radians(deg: f64) -> f64 {
+    deg * (std.f64.PI / 180.0f64)
+}
+
+pub fn haversine_meters(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let d_lat = to_radians(lat2 - lat1)
+    let d_lon = to_radians(lon2 - lon1)
+    let r_lat1 = to_radians(lat1)
+    let r_lat2 = to_radians(lat2)
+    let s1 = std.f64.sin(d_lat / 2.0f64)
+    let s2 = std.f64.sin(d_lon / 2.0f64)
+    let h = s1 * s1 + std.f64.cos(r_lat1) * std.f64.cos(r_lat2) * s2 * s2
+    let clamped = std.f64.clamp(h, 0.0f64, 1.0f64)
+    2.0f64 * EARTH_RADIUS_METERS * std.f64.asin(std.f64.sqrt(clamped))
+}
+
+/// Returns index of nearest alias within its radius_meters (default 150.0m).
+pub fn match_place_alias_index(lat: f64, lon: f64, aliases: [PlaceAlias]) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let best_dist: f64 = 0.0f64
+    for i in 0u64..aliases.len() {
+        let a = aliases[i]
+        let dist = haversine_meters(lat, lon, a.latitude, a.longitude)
+        if dist <= a.radius_meters {
+            let take = match best_idx {
+                .None => true,
+                .Some(_) => dist < best_dist
+            }
+            if take {
+                best_idx = .Some(i)
+                best_dist = dist
+            }
+        }
+    }
+    best_idx
+}
