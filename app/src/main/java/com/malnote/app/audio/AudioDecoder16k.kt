@@ -23,6 +23,15 @@ object AudioDecoder16k {
     private const val SOFT_LIMIT = 0.98f
 
     suspend fun decodeTo16kMonoFloat(audioPath: String): FloatArray = withContext(Dispatchers.IO) {
+        val raw = decodeRaw16kMonoFloat(audioPath)
+        if (raw.isEmpty()) raw else normalizeSpeechPcm(raw.copyOf())
+    }
+
+    /**
+     * Decodes local audio into DC-removed, anti-aliased 16kHz mono float PCM WITHOUT
+     * aggressive 8x RMS gain boosting — ideal input for Pyannote/CAM++ speaker diarization.
+     */
+    suspend fun decodeRaw16kMonoFloat(audioPath: String): FloatArray = withContext(Dispatchers.IO) {
         val file = File(audioPath)
         require(file.exists() && file.length() > 0L) { "음성 파일을 찾을 수 없어요: $audioPath" }
 
@@ -132,7 +141,7 @@ object AudioDecoder16k {
             } else {
                 resampleWindowed(merged, sampleRate, TARGET_SAMPLE_RATE)
             }
-            normalizeSpeechPcm(resampled)
+            removeDcOffset(resampled)
         } finally {
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
@@ -185,6 +194,39 @@ object AudioDecoder16k {
             }
         }
         return out
+    }
+
+    private fun removeDcOffset(samples: FloatArray): FloatArray {
+        if (samples.isEmpty()) return samples
+        var mean = 0.0
+        for (s in samples) mean += s
+        val dc = (mean / samples.size).toFloat()
+        for (i in samples.indices) {
+            samples[i] = (samples[i] - dc).coerceIn(-SOFT_LIMIT, SOFT_LIMIT)
+        }
+        return samples
+    }
+
+    /**
+     * Gentle peak normalization (max 3x gain) used only as a fallback retry for
+     * Pyannote/CAM++ on very quiet recordings so noise floor stays separated from speech.
+     */
+    internal fun gentlePeakNormalize(
+        samples: FloatArray,
+        targetPeak: Float = 0.55f,
+        maxGain: Float = 3.0f
+    ): FloatArray {
+        if (samples.isEmpty()) return samples
+        var maxAbs = 0f
+        for (s in samples) {
+            val a = abs(s)
+            if (a > maxAbs) maxAbs = a
+        }
+        if (maxAbs < 0.005f) return samples
+        val gain = (targetPeak / maxAbs).coerceIn(1.0f, maxGain)
+        return FloatArray(samples.size) { i ->
+            (samples[i] * gain).coerceIn(-SOFT_LIMIT, SOFT_LIMIT)
+        }
     }
 
     /**

@@ -549,4 +549,44 @@ object BloodNativeBridge {
             }
         }
     }
+
+    fun mergeSpeakerTurns(
+        turns: List<com.malnote.app.domain.SpeakerTurn>,
+        maxGapMs: Long = 600L,
+        maxTurnMs: Long = 25_000L,
+        minTurnMs: Long = 250L
+    ): List<com.malnote.app.domain.SpeakerTurn>? {
+        if (!isNativeActive) return null
+        val turnArr = JSONArray().apply {
+            turns.forEach { t ->
+                put(
+                    JSONObject()
+                        .put("startMs", t.startMs)
+                        .put("endMs", t.endMs)
+                        .put("speaker", t.speaker)
+                )
+            }
+        }
+        val resp = dispatch(
+            JSONObject()
+                .put("op", "merge_speaker_turns")
+                .put("turns", turnArr)
+                .put("maxGapMs", maxGapMs)
+                .put("maxTurnMs", maxTurnMs)
+                .put("minTurnMs", minTurnMs)
+        ) ?: return null
+        val arr = resp.optJSONArray("turns") ?: return null
+        return buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    com.malnote.app.domain.SpeakerTurn(
+                        startMs = o.optLong("startMs"),
+                        endMs = o.optLong("endMs"),
+                        speaker = o.optInt("speaker")
+                    )
+                )
+            }
+        }
+    }
 }

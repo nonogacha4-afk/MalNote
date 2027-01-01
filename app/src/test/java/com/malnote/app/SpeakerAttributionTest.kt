@@ -50,4 +50,27 @@ class SpeakerAttributionTest {
         assertNull(noSpk)
         assertEquals("화자 표시 없음", raw)
     }
+
+    @Test
+    fun mergeSpeakerTurns_filtersBlipsMergesGapsAndNormalizesIds() {
+        val raw = listOf(
+            SpeakerTurn(startMs = 2000L, endMs = 4000L, speaker = 9),
+            SpeakerTurn(startMs = 0L, endMs = 1500L, speaker = 5),
+            SpeakerTurn(startMs = 1600L, endMs = 1700L, speaker = 9), // 100ms noise blip
+            SpeakerTurn(startMs = 1800L, endMs = 1950L, speaker = 5), // 150ms noise blip
+            SpeakerTurn(startMs = 4500L, endMs = 6000L, speaker = 9)  // 500ms gap -> merges
+        )
+        val merged = SpeakerAttributionEngine.mergeSpeakerTurns(raw, maxGapMs = 600L, maxTurnMs = 25_000L, minTurnMs = 250L)
+        assertEquals(2, merged.size)
+        assertEquals(SpeakerTurn(0L, 1500L, 1), merged[0])
+        assertEquals(SpeakerTurn(2000L, 6000L, 2), merged[1])
+    }
+
+    @Test
+    fun speakerCountHint_exposesExpectedLabelsAndClusterCounts() {
+        assertEquals(
+            listOf("자동" to -1, "2명" to 2, "3명" to 3, "4명" to 4),
+            com.malnote.app.domain.SpeakerCountHint.entries.map { it.label to it.numClusters }
+        )
+    }
 }

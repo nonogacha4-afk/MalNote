@@ -590,6 +590,44 @@ fn dispatch_json_inner(req: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Fs 
         out.push_str("]}")
         return .Some(out)
     }
+    if op == "merge_speaker_turns" {
+        let turns: Vec<malnote_core.diarize.SpeakerTurn> = []
+        let t_opt = root.opt_field("turns")?
+        if t_opt is .Some(t_arr) {
+            loop (cur: std.json.Cursor = t_arr) {
+                let next = cur.next_elem()?
+                match next {
+                    .Some(elem) => {
+                        turns.push(malnote_core.diarize.SpeakerTurn {
+                            start_ms: elem.i64_or("startMs", 0i64)?,
+                            end_ms: elem.i64_or("endMs", 0i64)?,
+                            speaker: elem.i64_or("speaker", 0i64)?.to_i32()
+                        })
+                        continue(cur)
+                    },
+                    .None => break
+                }
+            }
+        }
+        let max_gap = root.i64_or("maxGapMs", 600i64)?
+        let max_turn = root.i64_or("maxTurnMs", 25000i64)?
+        let min_turn = root.i64_or("minTurnMs", 250i64)?
+        let merged = malnote_core.diarize.merge_speaker_turns(turns, max_gap, max_turn, min_turn)
+        out.push_str("{\"turns\":[")
+        for i in 0u64..merged.len() {
+            if i > 0u64 { out.push_str(",") }
+            let t = merged[i]
+            out.push_str("{\"startMs\":")
+            out.push_i64(t.start_ms)
+            out.push_str(",\"endMs\":")
+            out.push_i64(t.end_ms)
+            out.push_str(",\"speaker\":")
+            out.push_i64(t.speaker.to_i64())
+            out.push_str("}")
+        }
+        out.push_str("]}")
+        return .Some(out)
+    }
 
     .None
 }

@@ -1,7 +1,7 @@
 namespace malnote_core
 
 pub fn core_version() -> i32 {
-    20300
+    20400
 }
 
 @export("malnote_core_version")
@@ -9,6 +9,6 @@ pub fn export_core_version() -> i32 {
     core_version()
 }
 
-test "core_version returns 20300" {
-    assert core_version() == 20300
+test "core_version returns 20400" {
+    assert core_version() == 20400
 }

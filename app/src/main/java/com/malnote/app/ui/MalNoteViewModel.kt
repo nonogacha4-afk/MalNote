@@ -20,6 +20,7 @@ import com.malnote.app.data.ResolvedPlace
 import com.malnote.app.data.SqliteNoteSearchRepository
 import com.malnote.app.domain.AsrModelMode
 import com.malnote.app.domain.AudioSessionState
+import com.malnote.app.domain.SpeakerCountHint
 import com.malnote.app.domain.DownloadProgressSnapshot
 import com.malnote.app.domain.MalNoteTab
 import com.malnote.app.domain.NoteExportFormatter
@@ -182,6 +183,15 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     private val _diarizationEnabled = MutableStateFlow(prefs.getBoolean("diarization_enabled", true))
     val diarizationEnabled: StateFlow<Boolean> = _diarizationEnabled.asStateFlow()
 
+    private val _speakerCountHint = MutableStateFlow(
+        runCatching {
+            SpeakerCountHint.valueOf(
+                prefs.getString("speaker_count_hint", SpeakerCountHint.AUTO.name) ?: SpeakerCountHint.AUTO.name
+            )
+        }.getOrDefault(SpeakerCountHint.AUTO)
+    )
+    val speakerCountHint: StateFlow<SpeakerCountHint> = _speakerCountHint.asStateFlow()
+
     private val _audioStorageBytes = MutableStateFlow(0L)
     val audioStorageBytes: StateFlow<Long> = _audioStorageBytes.asStateFlow()
 
@@ -192,6 +202,7 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     init {
         asrEngine.setMode(_asrMode.value)
         asrEngine.setDiarizationEnabled(_diarizationEnabled.value)
+        asrEngine.setSpeakerCountHint(_speakerCountHint.value)
         refreshAudioStorageBytes()
         checkForUpdate(manual = false)
     }
@@ -200,6 +211,12 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
         _diarizationEnabled.value = enabled
         asrEngine.setDiarizationEnabled(enabled)
         prefs.edit().putBoolean("diarization_enabled", enabled).apply()
+    }
+
+    fun setSpeakerCountHint(hint: SpeakerCountHint) {
+        _speakerCountHint.value = hint
+        asrEngine.setSpeakerCountHint(hint)
+        prefs.edit().putString("speaker_count_hint", hint.name).apply()
     }
 
     fun selectAsrMode(mode: AsrModelMode) {

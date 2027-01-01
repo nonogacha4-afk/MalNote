@@ -104,6 +104,13 @@ enum class AsrModelMode(val label: String) {
     HIGH_PRECISION_WHISPER("고정밀 (BatiSay)")
 }
 
+enum class SpeakerCountHint(val label: String, val numClusters: Int) {
+    AUTO("자동", -1),
+    TWO("2명", 2),
+    THREE("3명", 3),
+    FOUR("4명", 4)
+}
+
 object StorageStatsHelper {
     private const val ONE_KB = 1024.0
     private const val ONE_MB = 1024.0 * 1024.0

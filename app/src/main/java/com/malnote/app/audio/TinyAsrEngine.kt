@@ -12,6 +12,8 @@ import com.malnote.app.bridge.BloodNativeBridge
 import com.malnote.app.domain.AsrEngine
 import com.malnote.app.domain.AsrModelMode
 import com.malnote.app.domain.SpeakerAttributionEngine
+import com.malnote.app.domain.SpeakerCountHint
+import com.malnote.app.domain.SpeakerTurn
 import com.malnote.app.domain.TranscriptSegment
 import com.malnote.app.domain.TranscriptSegmentBuilder
 import kotlinx.coroutines.Dispatchers
@@ -25,10 +27,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
- * Dual-engine 100% offline Korean ASR + CAM++ Speaker Diarization:
- * - FAST_SENSEVOICE: bundled SenseVoiceSmall INT8 (sherpa-onnx, assets/sensevoice-ko)
- * - HIGH_PRECISION_WHISPER: optional downloaded `batiai/batisay-ko-turbo` Q5_0 (whisper.cpp JNI)
- * Optional CAM++ + Pyannote diarization attributes speakers via pure Blood (`diarize.blood`).
+ * Dual-engine 100% offline Korean ASR with **Diarization-First** CAM++ Speaker Separation:
+ * 1. Decode raw DC-removed 16kHz PCM (no 8x noise boost)
+ * 2. Run Pyannote 3.0 + CAM++ -> merge/filter/normalize turns in Blood (`diarize.blood`)
+ * 3. Transcribe EACH speaker turn individually (with 120ms padding + per-turn RMS normalization)
+ *    using either `BatiSay-ko-turbo Q5_0` (single-context whisper.cpp) or `SenseVoiceSmall INT8`.
  */
 class TinyAsrEngine(context: Context) : AsrEngine {
 
@@ -43,6 +46,9 @@ class TinyAsrEngine(context: Context) : AsrEngine {
     @Volatile
     private var diarizationEnabled: Boolean = true
 
+    @Volatile
+    private var speakerCountHint: SpeakerCountHint = SpeakerCountHint.AUTO
+
     private val _isReady = MutableStateFlow(false)
     override val isReady: StateFlow<Boolean> = _isReady.asStateFlow()
 
@@ -54,6 +60,10 @@ class TinyAsrEngine(context: Context) : AsrEngine {
 
     fun setDiarizationEnabled(enabled: Boolean) {
         diarizationEnabled = enabled
+    }
+
+    fun setSpeakerCountHint(hint: SpeakerCountHint) {
+        speakerCountHint = hint
     }
 
     private suspend fun ensureSenseVoice(): OfflineRecognizer = withContext(Dispatchers.IO) {
@@ -90,31 +100,83 @@ class TinyAsrEngine(context: Context) : AsrEngine {
     override suspend fun transcribeFile(audioPath: String): List<TranscriptSegment> =
         withContext(Dispatchers.IO) {
             val tDecode0 = SystemClock.elapsedRealtime()
-            val samples = AudioDecoder16k.decodeTo16kMonoFloat(audioPath)
-            Log.i(TAG, "Decoded & normalized ${samples.size} samples (16kHz) from $audioPath in ${SystemClock.elapsedRealtime() - tDecode0}ms")
-            if (samples.isEmpty()) return@withContext emptyList()
+            val rawSamples = AudioDecoder16k.decodeRaw16kMonoFloat(audioPath)
+            Log.i(TAG, "Decoded raw ${rawSamples.size} samples (16kHz) from $audioPath in ${SystemClock.elapsedRealtime() - tDecode0}ms")
+            if (rawSamples.isEmpty()) return@withContext emptyList()
 
             val useBatiSay = activeMode == AsrModelMode.HIGH_PRECISION_WHISPER &&
                 whisperPack.isInstalled() &&
                 WhisperCppBridge.isAvailable
 
-            val rawSegments = if (useBatiSay) {
-                Log.i(TAG, "Transcribing with BatiSay-ko-turbo Q5_0 (whisper.cpp JNI) ...")
-                WhisperCppBridge.transcribe(whisperPack.modelPath(), samples, numThreads = 4)
-            } else {
-                transcribeWithSenseVoice(samples)
-            }
-
-            if (diarizationEnabled && rawSegments.isNotEmpty()) {
-                val turns = runCatching { speakerDiarizer.diarize(samples) }
+            // Phase 1: Diarization-First (Pyannote 3.0 + CAM++ on raw PCM -> Blood merge_speaker_turns)
+            if (diarizationEnabled && rawSamples.size >= MIN_DIARIZE_SAMPLES) {
+                val rawTurns = runCatching { speakerDiarizer.diarize(rawSamples, speakerCountHint) }
                     .onFailure { err -> Log.w(TAG, "CAM++ diarization skipped: ${err.message}") }
                     .getOrDefault(emptyList())
-                if (turns.isNotEmpty()) {
-                    return@withContext SpeakerAttributionEngine.assignSpeakers(rawSegments, turns)
+                val mergedTurns = SpeakerAttributionEngine.mergeSpeakerTurns(rawTurns)
+                Log.i(TAG, "Blood merged speaker turns: ${rawTurns.size} -> ${mergedTurns.size}")
+                if (mergedTurns.isNotEmpty()) {
+                    val turnSegments = if (useBatiSay) {
+                        WhisperCppBridge.transcribeTurns(
+                            modelPath = whisperPack.modelPath(),
+                            rawSamples16k = rawSamples,
+                            turns = mergedTurns,
+                            numThreads = 4
+                        )
+                    } else {
+                        transcribeTurnsWithSenseVoice(rawSamples, mergedTurns)
+                    }
+                    if (turnSegments.isNotEmpty()) {
+                        return@withContext turnSegments
+                    }
                 }
             }
-            rawSegments
+
+            // Fallback (diarization OFF, clip < 2s, or 0 turns detected): full normalized ASR
+            val normSamples = AudioDecoder16k.normalizeSpeechPcm(rawSamples.copyOf())
+            if (useBatiSay) {
+                Log.i(TAG, "Transcribing with BatiSay-ko-turbo Q5_0 (whisper.cpp JNI, full clip) ...")
+                WhisperCppBridge.transcribe(whisperPack.modelPath(), normSamples, numThreads = 4)
+            } else {
+                transcribeWithSenseVoice(normSamples)
+            }
         }
+
+    private suspend fun transcribeTurnsWithSenseVoice(
+        rawSamples: FloatArray,
+        turns: List<SpeakerTurn>
+    ): List<TranscriptSegment> {
+        val rec = ensureSenseVoice()
+        val sr = AudioDecoder16k.TARGET_SAMPLE_RATE
+        val padSamples = (sr * TURN_PAD_MS) / 1000
+        val out = mutableListOf<TranscriptSegment>()
+        for (turn in turns) {
+            val startIdx = ((turn.startMs * sr) / 1000L).toInt().minus(padSamples).coerceIn(0, rawSamples.size)
+            val endIdx = ((turn.endMs * sr) / 1000L).toInt().plus(padSamples).coerceIn(startIdx, rawSamples.size)
+            if (endIdx - startIdx < sr / 5) continue
+            val slice = AudioDecoder16k.normalizeSpeechPcm(rawSamples.copyOfRange(startIdx, endIdx))
+            val stream = rec.createStream()
+            try {
+                stream.acceptWaveform(slice, sr)
+                rec.decode(stream)
+                val result = rec.getResult(stream)
+                val cleaned = stripSenseVoiceTags(result.text)
+                if (cleaned.isNotEmpty()) {
+                    out.add(
+                        TranscriptSegment(
+                            startMs = turn.startMs,
+                            endMs = turn.endMs.coerceAtLeast(turn.startMs + 200L),
+                            text = "[화자 ${turn.speaker}] $cleaned"
+                        )
+                    )
+                }
+            } finally {
+                stream.release()
+            }
+        }
+        Log.i(TAG, "[SenseVoice] Diarization-first turn decode complete: ${out.size} segments")
+        return out
+    }
 
     private suspend fun transcribeWithSenseVoice(samples: FloatArray): List<TranscriptSegment> {
         val rec = ensureSenseVoice()
@@ -195,6 +257,8 @@ class TinyAsrEngine(context: Context) : AsrEngine {
         private const val FRAME_MS = 100
         private const val MIN_CHUNK_MS = 18_000
         private const val MAX_CHUNK_MS = 26_000
+        private const val MIN_DIARIZE_SAMPLES = 32_000 // 2 seconds
+        private const val TURN_PAD_MS = 120
         private val TAG_REGEX = Regex("""<\|[^|]*\|>""")
 
         internal fun stripSenseVoiceTags(raw: String): String =

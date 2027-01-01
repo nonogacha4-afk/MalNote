@@ -78,6 +78,7 @@ import com.malnote.app.BuildConfig
 import com.malnote.app.data.ReleaseInfo
 import com.malnote.app.domain.AsrModelMode
 import com.malnote.app.domain.AudioSessionPhase
+import com.malnote.app.domain.SpeakerCountHint
 import com.malnote.app.domain.DownloadProgressTracker
 import com.malnote.app.domain.MalNoteTab
 import com.malnote.app.domain.StorageStatsHelper
@@ -125,6 +126,7 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
     val asrMode by vm.asrMode.collectAsStateWithLifecycle()
     val whisperPackState by vm.whisperPackState.collectAsStateWithLifecycle()
     val diarizationEnabled by vm.diarizationEnabled.collectAsStateWithLifecycle()
+    val speakerCountHint by vm.speakerCountHint.collectAsStateWithLifecycle()
 
     var isRecordSheetOpen by remember { mutableStateOf(false) }
     var isSettingsSheetOpen by remember { mutableStateOf(false) }
@@ -605,6 +607,8 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
                 onDeleteWhisperPack = vm::deleteWhisperPack,
                 diarizationEnabled = diarizationEnabled,
                 onToggleDiarization = vm::setDiarizationEnabled,
+                speakerCountHint = speakerCountHint,
+                onSelectSpeakerCountHint = vm::setSpeakerCountHint,
                 onCleanupOldAudio = { vm.cleanupAudioOlderThanDays(30) },
                 updateState = updateState,
                 onCheckUpdate = { vm.checkForUpdate(manual = true) },
@@ -632,6 +636,8 @@ private fun MalNoteSettingsSheet(
     onDeleteWhisperPack: () -> Unit,
     diarizationEnabled: Boolean,
     onToggleDiarization: (Boolean) -> Unit,
+    speakerCountHint: SpeakerCountHint,
+    onSelectSpeakerCountHint: (SpeakerCountHint) -> Unit,
     onCleanupOldAudio: () -> Unit,
     updateState: UpdateUiState,
     onCheckUpdate: () -> Unit,
@@ -649,10 +655,10 @@ private fun MalNoteSettingsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 680.dp)
+                .heightIn(max = 760.dp)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp, vertical = 16.dp)
-                .padding(bottom = bottomInset + 16.dp),
+                .padding(bottom = bottomInset + 28.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Box(
@@ -893,6 +899,43 @@ private fun MalNoteSettingsSheet(
                             checked = diarizationEnabled,
                             onCheckedChange = onToggleDiarization
                         )
+                    }
+                    if (diarizationEnabled) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "화자 수",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.inkSecondary
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(colors.surfaceSecondary)
+                                    .padding(3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                SpeakerCountHint.entries.forEach { hint ->
+                                    val selected = speakerCountHint == hint
+                                    ApplePressSurface(
+                                        onClick = { onSelectSpeakerCountHint(hint) },
+                                        pressedScale = 0.96f,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(32.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (selected) colors.surface else Color.Transparent)
+                                    ) {
+                                        Text(
+                                            text = hint.label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (selected) colors.inkPrimary else colors.inkSecondary,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

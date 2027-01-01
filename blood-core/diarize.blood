@@ -132,3 +132,82 @@ pub fn assign_speakers(
     }
     out
 }
+
+/// Sorts turns chronologically, filters ultra-short blips (< min_turn_ms unless empty),
+/// merges consecutive same-speaker turns within max_gap_ms up to max_turn_ms,
+/// and normalizes speaker IDs to 1, 2, 3, ... in order of first appearance.
+pub fn merge_speaker_turns(
+    turns: [SpeakerTurn],
+    max_gap_ms: i64,
+    max_turn_ms: i64,
+    min_turn_ms: i64
+) -> Vec<SpeakerTurn> {
+    let sorted: Vec<SpeakerTurn> = []
+    for i in 0u64..turns.len() {
+        let t = turns[i]
+        if t.end_ms > t.start_ms {
+            sorted.push(t)
+        }
+    }
+    if sorted.len() == 0u64 {
+        return sorted
+    }
+    // Insertion sort by start_ms ascending
+    for i in 1u64..sorted.len() {
+        let key = sorted[i]
+        loop (j: u64 = i) {
+            if j == 0u64 {
+                sorted[0u64] = key
+                break
+            }
+            if sorted[j - 1u64].start_ms > key.start_ms {
+                sorted[j] = sorted[j - 1u64]
+                continue(j - 1u64)
+            }
+            sorted[j] = key
+            break
+        }
+    }
+    // Filter noise blips < min_turn_ms unless it would empty everything
+    let filtered: Vec<SpeakerTurn> = []
+    for i in 0u64..sorted.len() {
+        let t = sorted[i]
+        if t.end_ms - t.start_ms >= min_turn_ms {
+            filtered.push(t)
+        }
+    }
+    let work = if filtered.len() > 0u64 { filtered } else { sorted }
+
+    let merged: Vec<SpeakerTurn> = []
+    let cur = work[0u64]
+    for i in 1u64..work.len() {
+        let nxt = work[i]
+        let gap = nxt.start_ms - cur.end_ms
+        let span = max_i64(cur.end_ms, nxt.end_ms) - cur.start_ms
+        if nxt.speaker == cur.speaker && gap <= max_gap_ms && span <= max_turn_ms {
+            cur = SpeakerTurn {
+                start_ms: cur.start_ms,
+                end_ms: max_i64(cur.end_ms, nxt.end_ms),
+                speaker: cur.speaker
+            }
+        } else {
+            merged.push(cur)
+            cur = nxt
+        }
+    }
+    merged.push(cur)
+
+    // Normalize speaker IDs to 1, 2, 3, ... in order of appearance
+    let seen: Vec<i32> = []
+    let out: Vec<SpeakerTurn> = []
+    for i in 0u64..merged.len() {
+        let t = merged[i]
+        let label_id = normalize_speaker_id(mut seen, t.speaker)
+        out.push(SpeakerTurn {
+            start_ms: t.start_ms,
+            end_ms: t.end_ms,
+            speaker: label_id
+        })
+    }
+    out
+}

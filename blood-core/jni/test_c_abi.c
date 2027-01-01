@@ -39,7 +39,7 @@ static void call_once_ok(const char *req, const char *expect_substr) {
 int main(void) {
     blood_thread_enter();
 
-    assert(malnote_core_version() == 20300);
+    assert(malnote_core_version() == 20400);
     assert(malnote_time_of_day_from_hour(-1) == 3);
     assert(malnote_time_of_day_from_hour(10) == 1);
     double d = malnote_haversine_meters(37.4980, 127.0276, 37.4990, 127.0276);
@@ -80,6 +80,7 @@ int main(void) {
 
     // Speaker attribution test
     call_ok("{\"op\":\"assign_speakers\",\"segments\":[{\"startMs\":0,\"endMs\":2000,\"text\":\"안녕하세요\"},{\"startMs\":2200,\"endMs\":4000,\"text\":\"반갑습니다\"}],\"turns\":[{\"startMs\":0,\"endMs\":2100,\"speaker\":5},{\"startMs\":2150,\"endMs\":4100,\"speaker\":1}]}", "[화자 2] 반갑습니다");
+    call_ok("{\"op\":\"merge_speaker_turns\",\"turns\":[{\"startMs\":0,\"endMs\":1000,\"speaker\":9},{\"startMs\":1300,\"endMs\":2500,\"speaker\":9},{\"startMs\":3000,\"endMs\":4500,\"speaker\":3}],\"maxGapMs\":600,\"maxTurnMs\":25000,\"minTurnMs\":250}", "\"endMs\":2500,\"speaker\":1");
 
     // Verify malformed JSON returns -1 cleanly
     uint8_t out[64];

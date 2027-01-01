@@ -1,6 +1,6 @@
 Package {
     name: "malnote_core"
-    version: "2.3.0"
+    version: "2.4.0"
     caps: [.Clock, .Fs, .Random, .Stdio]
     test_caps: [.Env]
     ffi: Ffi {

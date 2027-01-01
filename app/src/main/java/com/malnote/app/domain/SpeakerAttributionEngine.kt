@@ -86,4 +86,45 @@ object SpeakerAttributionEngine {
         }
         return nearSpeaker
     }
+
+    fun mergeSpeakerTurns(
+        turns: List<SpeakerTurn>,
+        maxGapMs: Long = 600L,
+        maxTurnMs: Long = 25_000L,
+        minTurnMs: Long = 250L
+    ): List<SpeakerTurn> {
+        BloodNativeBridge.mergeSpeakerTurns(turns, maxGapMs, maxTurnMs, minTurnMs)?.let { return it }
+        val sorted = turns.filter { it.endMs > it.startMs }.sortedBy { it.startMs }
+        if (sorted.isEmpty()) return emptyList()
+
+        val filtered = sorted.filter { it.endMs - it.startMs >= minTurnMs }
+        val work = if (filtered.isNotEmpty()) filtered else sorted
+
+        val merged = mutableListOf<SpeakerTurn>()
+        var cur = work[0]
+        for (i in 1 until work.size) {
+            val nxt = work[i]
+            val gap = nxt.startMs - cur.endMs
+            val span = max(cur.endMs, nxt.endMs) - cur.startMs
+            if (nxt.speaker == cur.speaker && gap <= maxGapMs && span <= maxTurnMs) {
+                cur = cur.copy(endMs = max(cur.endMs, nxt.endMs))
+            } else {
+                merged.add(cur)
+                cur = nxt
+            }
+        }
+        merged.add(cur)
+
+        val seen = mutableListOf<Int>()
+        return merged.map { t ->
+            val idx = seen.indexOf(t.speaker)
+            val labelId = if (idx >= 0) {
+                idx + 1
+            } else {
+                seen.add(t.speaker)
+                seen.size
+            }
+            t.copy(speaker = labelId)
+        }
+    }
 }
