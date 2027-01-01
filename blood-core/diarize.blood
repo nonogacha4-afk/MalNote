@@ -1,0 +1,134 @@
+namespace malnote_core.diarize
+
+pub struct SpeakerTurn {
+    start_ms: i64,
+    end_ms: i64,
+    speaker: i32
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+/// Strips a leading "[화자 N] " prefix if present so re-attribution is idempotent.
+pub fn strip_speaker_prefix(text: str) -> str {
+    let prefix = "[화자 "
+    if !text.starts_with(prefix) {
+        return text.clone()
+    }
+    let plen = prefix.len()
+    let n = text.len()
+    let i = plen
+    loop {
+        if i >= n || !is_ascii_digit(text.byte(i)) { break }
+        i = i + 1u64
+    }
+    if i == plen || i >= n || text.byte(i) != 93u8 {
+        return text.clone()
+    }
+    let after = i + 1u64
+    if after < n && text.byte(after) == 32u8 {
+        after = after + 1u64
+    }
+    let v: view str = text[after..n]
+    v.to_owned()
+}
+
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+fn abs_i64(x: i64) -> i64 {
+    if x < 0i64 { 0i64 - x } else { x }
+}
+
+fn normalize_speaker_id(mut seen: Vec<i32>, raw: i32) -> i32 {
+    for i in 0u64..seen.len() {
+        if seen[i] == raw {
+            return (i + 1u64).to_i32()
+        }
+    }
+    seen.push(raw)
+    seen.len().to_i32()
+}
+
+fn pick_speaker(seg_start: i64, seg_end: i64, turns: [SpeakerTurn]) -> Option<i32> {
+    let best_overlap = 0i64
+    let best_spk: Option<i32> = .None
+    for i in 0u64..turns.len() {
+        let t = turns[i]
+        let ov = max_i64(0i64, min_i64(seg_end, t.end_ms) - max_i64(seg_start, t.start_ms))
+        if ov > best_overlap {
+            best_overlap = ov
+            best_spk = .Some(t.speaker)
+        }
+    }
+    if best_spk is .Some(_) {
+        return best_spk
+    }
+    // Nearest turn fallback within 1500ms
+    let seg_mid = (seg_start + seg_end) / 2i64
+    let best_dist = 1501i64
+    let near_spk: Option<i32> = .None
+    for i in 0u64..turns.len() {
+        let t = turns[i]
+        let dist = if seg_mid < t.start_ms {
+            t.start_ms - seg_mid
+        } else if seg_mid > t.end_ms {
+            seg_mid - t.end_ms
+        } else {
+            0i64
+        }
+        if dist < best_dist {
+            best_dist = abs_i64(dist)
+            near_spk = .Some(t.speaker)
+        }
+    }
+    near_spk
+}
+
+/// Assigns normalized speaker labels ("[화자 1] ", "[화자 2] ", ...) to transcript segments.
+pub fn assign_speakers(
+    segments: [malnote_core.segment.TranscriptSegment],
+    turns: [SpeakerTurn]
+) -> Vec<malnote_core.segment.TranscriptSegment> {
+    let out: Vec<malnote_core.segment.TranscriptSegment> = []
+    if turns.len() == 0u64 {
+        for i in 0u64..segments.len() {
+            out.push(segments[i].clone())
+        }
+        return out
+    }
+    let seen: Vec<i32> = []
+    for i in 0u64..segments.len() {
+        let seg = segments[i]
+        let clean = strip_speaker_prefix(seg.text).trim()
+        let picked = pick_speaker(seg.start_ms, seg.end_ms, turns)
+        match picked {
+            .Some(raw_spk) => {
+                let label_id = normalize_speaker_id(mut seen, raw_spk)
+                let prefixed = "[화자 "
+                std.text.push_i64(mut prefixed, label_id.to_i64())
+                prefixed.push("] ")
+                prefixed.push(clean)
+                out.push(malnote_core.segment.TranscriptSegment {
+                    start_ms: seg.start_ms,
+                    end_ms: seg.end_ms,
+                    text: prefixed
+                })
+            },
+            .None => {
+                out.push(malnote_core.segment.TranscriptSegment {
+                    start_ms: seg.start_ms,
+                    end_ms: seg.end_ms,
+                    text: clean
+                })
+            }
+        }
+    }
+    out
+}

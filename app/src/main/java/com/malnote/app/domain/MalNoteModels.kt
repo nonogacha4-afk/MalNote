@@ -101,7 +101,7 @@ enum class ThemePreference(val label: String) {
 
 enum class AsrModelMode(val label: String) {
     FAST_SENSEVOICE("기본 (SenseVoice)"),
-    HIGH_PRECISION_WHISPER("고정밀 (Whisper)")
+    HIGH_PRECISION_WHISPER("고정밀 (BatiSay)")
 }
 
 object StorageStatsHelper {

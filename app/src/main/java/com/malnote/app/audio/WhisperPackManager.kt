@@ -15,34 +15,24 @@ import java.net.URL
 import kotlin.coroutines.coroutineContext
 
 /**
- * Manages optional on-demand download of the Whisper large-v3-turbo INT8 Korean ASR pack
- * stored under app filesDir so the base APK stays lean.
+ * Manages optional on-demand download of the Korean-fine-tuned `batiai/batisay-ko-turbo`
+ * (Whisper large-v3-turbo GGML Q5_0, ~547 MB single file) stored under app filesDir.
  */
 class WhisperPackManager(
     val packDir: File,
-    private val minEncoderBytes: Long = MIN_ENCODER_BYTES,
-    private val minDecoderBytes: Long = MIN_DECODER_BYTES,
-    private val minTokensBytes: Long = MIN_TOKENS_BYTES
+    private val minModelBytes: Long = MIN_MODEL_BYTES
 ) {
     constructor(context: Context) : this(File(context.filesDir, RELATIVE_DIR))
 
-    private val encoderFile get() = File(packDir, ENCODER_NAME)
-    private val decoderFile get() = File(packDir, DECODER_NAME)
-    private val tokensFile get() = File(packDir, TOKENS_NAME)
+    private val modelFile get() = File(packDir, MODEL_NAME)
 
-    fun encoderPath(): String = encoderFile.absolutePath
-    fun decoderPath(): String = decoderFile.absolutePath
-    fun tokensPath(): String = tokensFile.absolutePath
+    fun modelPath(): String = modelFile.absolutePath
 
     fun isInstalled(): Boolean =
-        encoderFile.exists() && encoderFile.length() >= minEncoderBytes &&
-            decoderFile.exists() && decoderFile.length() >= minDecoderBytes &&
-            tokensFile.exists() && tokensFile.length() >= minTokensBytes
+        modelFile.exists() && modelFile.length() >= minModelBytes
 
     fun installedBytes(): Long =
-        listOf(encoderFile, decoderFile, tokensFile)
-            .filter { it.exists() }
-            .sumOf { it.length() }
+        if (modelFile.exists()) modelFile.length() else 0L
 
     fun deletePack(): Boolean {
         if (!packDir.exists()) return true
@@ -52,93 +42,70 @@ class WhisperPackManager(
     suspend fun downloadPack(
         onProgress: (DownloadProgressSnapshot) -> Unit
     ): Result<Unit> = withContext(Dispatchers.IO) {
+        val tmpFile = File(packDir, "$MODEL_NAME.part")
+        var conn: HttpURLConnection? = null
         try {
             packDir.mkdirs()
-            val specs = listOf(
-                Triple("$HF_BASE/$TOKENS_NAME", tokensFile, minTokensBytes),
-                Triple("$HF_BASE/$DECODER_NAME", decoderFile, minDecoderBytes),
-                Triple("$HF_BASE/$ENCODER_NAME", encoderFile, minEncoderBytes)
-            )
-            var completedBefore = 0L
+            tmpFile.delete()
+            conn = (URL(MODEL_URL).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 15_000
+                readTimeout = 60_000
+                setRequestProperty("User-Agent", "MalNote-Android")
+            }
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                return@withContext Result.failure(IllegalStateException("모델 다운로드 실패 ($code)"))
+            }
+            val expectedTotal = conn.contentLengthLong.takeIf { it > 0L } ?: TOTAL_EXPECTED_BYTES
+            var downloaded = 0L
             val startedMs = SystemClock.elapsedRealtime()
             var lastEmitMs = startedMs
 
-            for ((urlStr, targetFile, minBytes) in specs) {
-                if (targetFile.exists() && targetFile.length() >= minBytes) {
-                    completedBefore += targetFile.length()
-                    continue
-                }
-                val tmpFile = File(packDir, "${targetFile.name}.part")
-                tmpFile.delete()
-                var conn: HttpURLConnection? = null
-                try {
-                    conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                        instanceFollowRedirects = true
-                        connectTimeout = 15_000
-                        readTimeout = 60_000
-                        setRequestProperty("User-Agent", "MalNote-Android")
-                    }
-                    val code = conn.responseCode
-                    if (code !in 200..299) {
-                        return@withContext Result.failure(IllegalStateException("모델 다운로드 실패 ($code)"))
-                    }
-                    var fileBytes = 0L
-                    conn.inputStream.use { input ->
-                        FileOutputStream(tmpFile).use { output ->
-                            val buf = ByteArray(32 * 1024)
-                            while (true) {
-                                coroutineContext.ensureActive()
-                                val read = input.read(buf)
-                                if (read == -1) break
-                                output.write(buf, 0, read)
-                                fileBytes += read
-                                val nowMs = SystemClock.elapsedRealtime()
-                                if (nowMs - lastEmitMs >= 150L) {
-                                    lastEmitMs = nowMs
-                                    val totalDown = completedBefore + fileBytes
-                                    val rate = DownloadProgressTracker.computeRate(totalDown, nowMs - startedMs)
-                                    onProgress(DownloadProgressSnapshot(totalDown, TOTAL_EXPECTED_BYTES, rate))
-                                }
-                            }
+            conn.inputStream.use { input ->
+                FileOutputStream(tmpFile).use { output ->
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val read = input.read(buf)
+                        if (read == -1) break
+                        output.write(buf, 0, read)
+                        downloaded += read
+                        val nowMs = SystemClock.elapsedRealtime()
+                        if (nowMs - lastEmitMs >= 150L) {
+                            lastEmitMs = nowMs
+                            val rate = DownloadProgressTracker.computeRate(downloaded, nowMs - startedMs)
+                            onProgress(DownloadProgressSnapshot(downloaded, expectedTotal, rate))
                         }
                     }
-                    if (fileBytes < minBytes) {
-                        tmpFile.delete()
-                        return@withContext Result.failure(IllegalStateException("모델 파일이 불완전해요. 다시 시도해 주세요."))
-                    }
-                    if (targetFile.exists()) targetFile.delete()
-                    tmpFile.renameTo(targetFile)
-                    completedBefore += fileBytes
-                } catch (ce: CancellationException) {
-                    tmpFile.delete()
-                    throw ce
-                } finally {
-                    conn?.disconnect()
                 }
             }
             val elapsedMs = SystemClock.elapsedRealtime() - startedMs
-            val rate = DownloadProgressTracker.computeRate(completedBefore, elapsedMs)
-            onProgress(DownloadProgressSnapshot(completedBefore, completedBefore.coerceAtLeast(TOTAL_EXPECTED_BYTES), rate))
-            if (!isInstalled()) {
-                return@withContext Result.failure(IllegalStateException("고정밀 모델 검증에 실패했어요."))
+            val rate = DownloadProgressTracker.computeRate(downloaded, elapsedMs)
+            onProgress(DownloadProgressSnapshot(downloaded, expectedTotal, rate))
+            if (downloaded < minModelBytes) {
+                tmpFile.delete()
+                return@withContext Result.failure(IllegalStateException("모델 파일이 불완전해요. 다시 시도해 주세요."))
             }
+            if (modelFile.exists()) modelFile.delete()
+            tmpFile.renameTo(modelFile)
             Result.success(Unit)
         } catch (ce: CancellationException) {
+            tmpFile.delete()
             throw ce
         } catch (t: Throwable) {
+            tmpFile.delete()
             Result.failure(t)
+        } finally {
+            conn?.disconnect()
         }
     }
 
     companion object {
-        const val RELATIVE_DIR = "models/whisper-turbo"
-        const val ENCODER_NAME = "turbo-encoder.int8.onnx"
-        const val DECODER_NAME = "turbo-decoder.int8.onnx"
-        const val TOKENS_NAME = "turbo-tokens.txt"
-        const val HF_BASE = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-turbo/resolve/main"
-        const val MIN_ENCODER_BYTES = 600_000_000L
-        const val MIN_DECODER_BYTES = 300_000_000L
-        const val MIN_TOKENS_BYTES = 500_000L
-        const val TOTAL_EXPECTED_BYTES = 1_036_613_791L
+        const val RELATIVE_DIR = "models/batisay-ko-turbo"
+        const val MODEL_NAME = "ggml-batisay-ko-turbo-q5_0.bin"
+        const val MODEL_URL = "https://huggingface.co/batiai/batisay-ko-turbo/resolve/main/$MODEL_NAME"
+        const val MIN_MODEL_BYTES = 500_000_000L
+        const val TOTAL_EXPECTED_BYTES = 574_041_195L
     }
 }

@@ -179,6 +179,9 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     val whisperPackState: StateFlow<WhisperPackUiState> = _whisperPackState.asStateFlow()
     private var whisperDownloadJob: Job? = null
 
+    private val _diarizationEnabled = MutableStateFlow(prefs.getBoolean("diarization_enabled", true))
+    val diarizationEnabled: StateFlow<Boolean> = _diarizationEnabled.asStateFlow()
+
     private val _audioStorageBytes = MutableStateFlow(0L)
     val audioStorageBytes: StateFlow<Long> = _audioStorageBytes.asStateFlow()
 
@@ -188,20 +191,27 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         asrEngine.setMode(_asrMode.value)
+        asrEngine.setDiarizationEnabled(_diarizationEnabled.value)
         refreshAudioStorageBytes()
         checkForUpdate(manual = false)
     }
 
+    fun setDiarizationEnabled(enabled: Boolean) {
+        _diarizationEnabled.value = enabled
+        asrEngine.setDiarizationEnabled(enabled)
+        prefs.edit().putBoolean("diarization_enabled", enabled).apply()
+    }
+
     fun selectAsrMode(mode: AsrModelMode) {
         if (mode == AsrModelMode.HIGH_PRECISION_WHISPER && !whisperPackManager.isInstalled()) {
-            _toastMessage.value = "먼저 고정밀 팩을 내려받아 주세요."
+            _toastMessage.value = "먼저 BatiSay 고정밀 팩을 내려받아 주세요."
             return
         }
         _asrMode.value = mode
         asrEngine.setMode(mode)
         prefs.edit().putString("asr_mode", mode.name).apply()
         _toastMessage.value = if (mode == AsrModelMode.HIGH_PRECISION_WHISPER) {
-            "고정밀 Whisper large-v3-turbo 모드를 켰어요."
+            "고정밀 BatiSay-ko-turbo 모드를 켰어요."
         } else {
             "기본 SenseVoice 고속 모드로 전환했어요."
         }
@@ -254,7 +264,7 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
             asrEngine.release()
             prefs.edit().putString("asr_mode", AsrModelMode.FAST_SENSEVOICE.name).apply()
         }
-        _toastMessage.value = "고정밀 Whisper 팩을 삭제했어요."
+        _toastMessage.value = "고정밀 BatiSay 팩을 삭제했어요."
     }
 
     fun setThemePreference(pref: ThemePreference) {

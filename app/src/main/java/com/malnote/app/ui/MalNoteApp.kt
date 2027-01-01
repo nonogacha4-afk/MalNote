@@ -124,6 +124,7 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
     val audioStorageBytes by vm.audioStorageBytes.collectAsStateWithLifecycle()
     val asrMode by vm.asrMode.collectAsStateWithLifecycle()
     val whisperPackState by vm.whisperPackState.collectAsStateWithLifecycle()
+    val diarizationEnabled by vm.diarizationEnabled.collectAsStateWithLifecycle()
 
     var isRecordSheetOpen by remember { mutableStateOf(false) }
     var isSettingsSheetOpen by remember { mutableStateOf(false) }
@@ -602,6 +603,8 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
                 onStartWhisperDownload = vm::startWhisperPackDownload,
                 onCancelWhisperDownload = vm::cancelWhisperPackDownload,
                 onDeleteWhisperPack = vm::deleteWhisperPack,
+                diarizationEnabled = diarizationEnabled,
+                onToggleDiarization = vm::setDiarizationEnabled,
                 onCleanupOldAudio = { vm.cleanupAudioOlderThanDays(30) },
                 updateState = updateState,
                 onCheckUpdate = { vm.checkForUpdate(manual = true) },
@@ -627,6 +630,8 @@ private fun MalNoteSettingsSheet(
     onStartWhisperDownload: () -> Unit,
     onCancelWhisperDownload: () -> Unit,
     onDeleteWhisperPack: () -> Unit,
+    diarizationEnabled: Boolean,
+    onToggleDiarization: (Boolean) -> Unit,
     onCleanupOldAudio: () -> Unit,
     updateState: UpdateUiState,
     onCheckUpdate: () -> Unit,
@@ -809,11 +814,11 @@ private fun MalNoteSettingsSheet(
                     when (whisperPackState) {
                         WhisperPackUiState.NotInstalled -> {
                             Text(
-                                text = "Whisper large-v3-turbo (약 988 MB · Wi-Fi 권장)",
+                                text = "BatiSay-ko-turbo Q5_0 (약 547 MB · 한국어 특화)",
                                 style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                                 color = colors.inkSecondary
                             )
-                            SheetActionButton("고정밀 팩 다운로드", colors.accentInteractive, Color.White, onStartWhisperDownload)
+                            SheetActionButton("BatiSay 고정밀 팩 다운로드", colors.accentInteractive, Color.White, onStartWhisperDownload)
                         }
                         is WhisperPackUiState.Downloading -> {
                             LinearProgressIndicator(
@@ -837,7 +842,7 @@ private fun MalNoteSettingsSheet(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "Whisper large-v3-turbo 설치됨 (${StorageStatsHelper.formatStorageMb(whisperPackState.sizeBytes)})",
+                                    text = "BatiSay-ko-turbo 설치됨 (${StorageStatsHelper.formatStorageMb(whisperPackState.sizeBytes)})",
                                     style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                                     color = colors.inkSecondary,
                                     modifier = Modifier.weight(1f)
@@ -862,6 +867,32 @@ private fun MalNoteSettingsSheet(
                             Text(whisperPackState.message, style = MaterialTheme.typography.labelMedium, color = colors.accentRecord)
                             SheetActionButton("다시 시도", colors.accentInteractive, Color.White, onStartWhisperDownload)
                         }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "화자 구분 (CAM++)",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.inkPrimary
+                            )
+                            Text(
+                                text = "오프라인으로 대화 상대(화자 1, 2…) 자동 분리",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.inkSecondary
+                            )
+                        }
+                        androidx.compose.material3.Switch(
+                            checked = diarizationEnabled,
+                            onCheckedChange = onToggleDiarization
+                        )
                     }
                 }
             }

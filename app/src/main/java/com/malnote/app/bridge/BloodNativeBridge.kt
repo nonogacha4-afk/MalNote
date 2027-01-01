@@ -511,4 +511,42 @@ object BloodNativeBridge {
                 .put("dbPath", dbPath)
                 .put("aliasId", aliasId)
         )?.optBoolean("ok")
+
+    fun assignSpeakers(
+        segments: List<TranscriptSegment>,
+        turns: List<com.malnote.app.domain.SpeakerTurn>
+    ): List<TranscriptSegment>? {
+        if (!isNativeActive) return null
+        val turnArr = JSONArray().apply {
+            turns.forEach { t ->
+                put(
+                    JSONObject()
+                        .put("startMs", t.startMs)
+                        .put("endMs", t.endMs)
+                        .put("speaker", t.speaker)
+                )
+            }
+        }
+        val resp = dispatch(
+            JSONObject()
+                .put("op", "assign_speakers")
+                .put("segments", segmentsToJson(segments))
+                .put("turns", turnArr)
+        ) ?: return null
+        val arr = resp.optJSONArray("segments") ?: return null
+        return buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    TranscriptSegment(
+                        id = segments.getOrNull(i)?.id ?: 0L,
+                        noteId = segments.getOrNull(i)?.noteId ?: 0L,
+                        startMs = o.optLong("startMs"),
+                        endMs = o.optLong("endMs"),
+                        text = o.optString("text")
+                    )
+                )
+            }
+        }
+    }
 }

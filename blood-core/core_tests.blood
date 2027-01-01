@@ -269,3 +269,25 @@ test "bsqlite db full CRUD cascade and transcript rebuild" {
         assert ok
     }
 }
+
+test "diarize assigns speakers by overlap normalizes order and is idempotent" {
+    let segs: Vec<malnote_core.segment.TranscriptSegment> = [
+        malnote_core.segment.TranscriptSegment { start_ms: 0i64, end_ms: 3000i64, text: "[화자 9] 안녕하세요" },
+        malnote_core.segment.TranscriptSegment { start_ms: 3500i64, end_ms: 6000i64, text: "네 반갑습니다" },
+        malnote_core.segment.TranscriptSegment { start_ms: 6200i64, end_ms: 8000i64, text: "회의 시작할게요" }
+    ]
+    let turns: Vec<malnote_core.diarize.SpeakerTurn> = [
+        malnote_core.diarize.SpeakerTurn { start_ms: 0i64, end_ms: 3100i64, speaker: 7i32 },
+        malnote_core.diarize.SpeakerTurn { start_ms: 3400i64, end_ms: 6100i64, speaker: 2i32 },
+        malnote_core.diarize.SpeakerTurn { start_ms: 6150i64, end_ms: 8200i64, speaker: 7i32 }
+    ]
+    let res = malnote_core.diarize.assign_speakers(segs, turns)
+    assert res.len() == 3u64
+    assert res[0u64].text == "[화자 1] 안녕하세요"
+    assert res[1u64].text == "[화자 2] 네 반갑습니다"
+    assert res[2u64].text == "[화자 1] 회의 시작할게요"
+
+    let empty_turns: Vec<malnote_core.diarize.SpeakerTurn> = []
+    let unchanged = malnote_core.diarize.assign_speakers(segs, empty_turns)
+    assert unchanged[1u64].text == "네 반갑습니다"
+}

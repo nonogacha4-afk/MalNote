@@ -18,31 +18,25 @@ class WhisperPackManagerTest {
     @Test
     fun asrModelMode_exposesKoreanLabelsInOrder() {
         assertEquals(
-            listOf("기본 (SenseVoice)", "고정밀 (Whisper)"),
+            listOf("기본 (SenseVoice)", "고정밀 (BatiSay)"),
             AsrModelMode.entries.map { it.label }
         )
     }
 
     @Test
     fun isInstalled_falseWhenEmptyOrTruncated_trueWhenValid() {
-        val dir = tempFolder.newFolder("whisper-pack")
-        val mgr = WhisperPackManager(
-            packDir = dir,
-            minEncoderBytes = 100L,
-            minDecoderBytes = 50L,
-            minTokensBytes = 20L
-        )
+        val dir = tempFolder.newFolder("batisay-pack")
+        val mgr = WhisperPackManager(packDir = dir, minModelBytes = 100L)
         assertFalse(mgr.isInstalled())
         assertEquals(0L, mgr.installedBytes())
 
-        File(dir, WhisperPackManager.ENCODER_NAME).writeBytes(ByteArray(100))
-        File(dir, WhisperPackManager.DECODER_NAME).writeBytes(ByteArray(10)) // too small
-        File(dir, WhisperPackManager.TOKENS_NAME).writeBytes(ByteArray(20))
+        val model = File(dir, WhisperPackManager.MODEL_NAME)
+        model.writeBytes(ByteArray(40))
         assertFalse(mgr.isInstalled())
 
-        File(dir, WhisperPackManager.DECODER_NAME).writeBytes(ByteArray(50))
+        model.writeBytes(ByteArray(120))
         assertTrue(mgr.isInstalled())
-        assertEquals(170L, mgr.installedBytes())
+        assertEquals(120L, mgr.installedBytes())
 
         assertTrue(mgr.deletePack())
         assertFalse(mgr.isInstalled())

@@ -554,6 +554,42 @@ fn dispatch_json_inner(req: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Fs 
         out.push_str(if ok { "{\"ok\":true}" } else { "{\"ok\":false}" })
         return .Some(out)
     }
+    if op == "assign_speakers" {
+        let segs = parse_segments_array(root, "segments")?
+        let turns: Vec<malnote_core.diarize.SpeakerTurn> = []
+        let t_opt = root.opt_field("turns")?
+        if t_opt is .Some(t_arr) {
+            loop (cur: std.json.Cursor = t_arr) {
+                let next = cur.next_elem()?
+                match next {
+                    .Some(elem) => {
+                        turns.push(malnote_core.diarize.SpeakerTurn {
+                            start_ms: elem.i64_or("startMs", 0i64)?,
+                            end_ms: elem.i64_or("endMs", 0i64)?,
+                            speaker: elem.i64_or("speaker", 0i64)?.to_i32()
+                        })
+                        continue(cur)
+                    },
+                    .None => break
+                }
+            }
+        }
+        let assigned = malnote_core.diarize.assign_speakers(segs, turns)
+        out.push_str("{\"segments\":[")
+        for i in 0u64..assigned.len() {
+            if i > 0u64 { out.push_str(",") }
+            let s = assigned[i]
+            out.push_str("{\"startMs\":")
+            out.push_i64(s.start_ms)
+            out.push_str(",\"endMs\":")
+            out.push_i64(s.end_ms)
+            out.push_str(",\"text\":")
+            push_json_str(mut out, s.text)
+            out.push_str("}")
+        }
+        out.push_str("]}")
+        return .Some(out)
+    }
 
     .None
 }

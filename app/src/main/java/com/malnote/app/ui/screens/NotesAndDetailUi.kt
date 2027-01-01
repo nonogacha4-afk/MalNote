@@ -869,13 +869,41 @@ fun NoteDetailSheet(
                                     modifier = Modifier.padding(top = 2.dp)
                                 )
                             }
-                            Text(
-                                text = seg.text,
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontSize = 14.5.sp,
-                                color = colors.inkPrimary,
-                                modifier = Modifier.weight(1f)
-                            )
+                            val (speakerNum, bodyText) = remember(seg.text) {
+                                com.malnote.app.domain.SpeakerAttributionEngine.parseSpeakerPrefix(seg.text)
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                if (speakerNum != null) {
+                                    val pillColor = when ((speakerNum - 1) % 4) {
+                                        0 -> Color(0xFF0A84FF)
+                                        1 -> Color(0xFF30B0C7)
+                                        2 -> Color(0xFFFF9F0A)
+                                        else -> Color(0xFFBF5AF2)
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = pillColor.copy(alpha = 0.14f)
+                                    ) {
+                                        Text(
+                                            text = "화자 $speakerNum",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontSize = 11.sp,
+                                            color = pillColor,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = bodyText,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontSize = 14.5.sp,
+                                    color = colors.inkPrimary
+                                )
+                            }
                             ApplePressSurface(onClick = { editingSegment = seg }, modifier = Modifier.size(28.dp)) {
                                 Icon(Icons.Rounded.Edit, "수정", tint = colors.inkTertiary, modifier = Modifier.size(16.dp))
                             }
