@@ -207,3 +207,65 @@ test "updater semver progress and apk validation" {
     assert !malnote_core.updater.validate_downloaded_apk(10000i64, 20000i64)
     assert malnote_core.updater.validate_downloaded_apk(20000i64, 20000i64)
 }
+
+test "audio silence chunker picks lowest energy pause inside window" {
+    let rms: Vec<f32> = Vec.filled<f32>(50u64, 0.25f32)
+    rms[22u64] = 0.005f32
+    rms[41u64] = 0.004f32
+    let splits = malnote_core.audio.find_silence_split_points(rms, 1000i32, 18000i32, 26000i32)
+    assert splits.len() == 2u64
+    assert splits[0u64] == 22i32
+    assert splits[1u64] == 41i32
+}
+
+test "bsqlite db full CRUD cascade and transcript rebuild" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("malnote_db_")?
+        let db_path_r: Result<str, std.sys.IoError> = try dir.join("malnote.db")
+        let db_path = match db_path_r {
+            .Ok(p) => p,
+            .Err(_) => { dir.close()?; assert false; return }
+        }
+        assert malnote_core.db.db_init(db_path)
+
+        let segs: Vec<malnote_core.segment.TranscriptSegment> = [
+            malnote_core.segment.TranscriptSegment { start_ms: 0i64, end_ms: 3000i64, text: "첫 번째 문장" },
+            malnote_core.segment.TranscriptSegment { start_ms: 3500i64, end_ms: 6000i64, text: "두 번째 문장" }
+        ]
+        let saved_opt = malnote_core.db.db_save_note(
+            db_path, "병원 메모", 1796432400000i64, 6000i64,
+            "MORNING", "병원", .Some(37.4980f64), .Some(127.0276f64),
+            "/tmp/a.m4a", "", "RECORDED", segs
+        )
+        let ok = match saved_opt {
+            .Some(note_id) => {
+                let alias_opt = malnote_core.db.db_upsert_place_alias(db_path, "집", 37.5f64, 127.0f64, 150.0f64)
+                let snap_opt = malnote_core.db.db_list_all(db_path)
+                let seg_rows_opt = malnote_core.db.db_list_segments(db_path, note_id)
+                let step1 = match (snap_opt, seg_rows_opt) {
+                    (.Some(snap), .Some(seg_rows)) => {
+                        let a_ok = alias_opt is .Some(_) && snap.aliases.len() == 1u64 && snap.aliases[0u64].label == "집"
+                        let n_ok = snap.notes.len() == 1u64 && snap.notes[0u64].transcript_text == "첫 번째 문장 두 번째 문장"
+                        let s_ok = seg_rows.len() == 2u64
+                        let u_ok = if s_ok { malnote_core.db.db_update_segment_text(db_path, seg_rows[0u64].id, "수정된 첫 문장") } else { false }
+                        let s2_ok = match malnote_core.db.db_list_all(db_path) {
+                            .Some(s2) => s2.notes.len() == 1u64 && s2.notes[0u64].transcript_text == "수정된 첫 문장 두 번째 문장",
+                            .None => false
+                        }
+                        a_ok && n_ok && s_ok && u_ok && s2_ok
+                    },
+                    _ => false
+                }
+                let del = malnote_core.db.db_delete_note(db_path, note_id)
+                let after_ok = match malnote_core.db.db_list_segments(db_path, note_id) {
+                    .Some(as2) => as2.len() == 0u64,
+                    .None => false
+                }
+                step1 && del.deleted && del.audio_path == .Some("/tmp/a.m4a") && after_ok
+            },
+            .None => false
+        }
+        dir.close()?
+        assert ok
+    }
+}

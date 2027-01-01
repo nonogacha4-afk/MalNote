@@ -7,7 +7,8 @@ import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
-import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
+import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
+import com.malnote.app.bridge.BloodNativeBridge
 import com.malnote.app.domain.AsrEngine
 import com.malnote.app.domain.TranscriptSegment
 import com.malnote.app.domain.TranscriptSegmentBuilder
@@ -22,8 +23,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
- * Bundled 100% offline Korean Zipformer2 INT8 ASR engine backed by sherpa-onnx 2.0.4.
- * Processes audio in 28-second chunks so long (2h+) recordings stay well within mobile RAM.
+ * Bundled 100% offline Korean SenseVoiceSmall INT8 ASR engine backed by sherpa-onnx 2.0.4.
+ * Splits long recordings at quiet pause boundaries computed by Blood's audio chunker.
  */
 class TinyAsrEngine(context: Context) : AsrEngine {
 
@@ -45,24 +46,23 @@ class TinyAsrEngine(context: Context) : AsrEngine {
                     featureDim = 80
                 ),
                 modelConfig = OfflineModelConfig(
-                    transducer = OfflineTransducerModelConfig(
-                        encoder = "$ASSET_DIR/encoder-epoch-99-avg-1.int8.onnx",
-                        decoder = "$ASSET_DIR/decoder-epoch-99-avg-1.int8.onnx",
-                        joiner = "$ASSET_DIR/joiner-epoch-99-avg-1.int8.onnx"
+                    senseVoice = OfflineSenseVoiceModelConfig(
+                        model = "$ASSET_DIR/model.int8.onnx",
+                        language = "ko",
+                        useInverseTextNormalization = true
                     ),
                     tokens = "$ASSET_DIR/tokens.txt",
-                    numThreads = 2,
+                    numThreads = 4,
                     debug = false,
-                    provider = "cpu",
-                    modelType = ""
+                    provider = "cpu"
                 ),
                 decodingMethod = "greedy_search"
             )
-            Log.i(TAG, "Initializing OfflineRecognizer from assets/$ASSET_DIR ...")
+            Log.i(TAG, "Initializing SenseVoiceSmall INT8 (ko) from assets/$ASSET_DIR ...")
             val rec = OfflineRecognizer(assetManager = appContext.assets, config = config)
             recognizer = rec
             _isReady.value = true
-            Log.i(TAG, "OfflineRecognizer ready in ${SystemClock.elapsedRealtime() - t0}ms")
+            Log.i(TAG, "SenseVoice OfflineRecognizer ready in ${SystemClock.elapsedRealtime() - t0}ms")
             rec
         }
     }
@@ -72,14 +72,31 @@ class TinyAsrEngine(context: Context) : AsrEngine {
             val rec = ensureRecognizer()
             val tDecode0 = SystemClock.elapsedRealtime()
             val samples = AudioDecoder16k.decodeTo16kMonoFloat(audioPath)
-            Log.i(TAG, "Decoded ${samples.size} samples (16kHz) from $audioPath in ${SystemClock.elapsedRealtime() - tDecode0}ms")
+            Log.i(TAG, "Decoded & normalized ${samples.size} samples (16kHz) from $audioPath in ${SystemClock.elapsedRealtime() - tDecode0}ms")
             if (samples.isEmpty()) return@withContext emptyList()
 
-            val chunkSamples = CHUNK_SECONDS * AudioDecoder16k.TARGET_SAMPLE_RATE
+            val frameRms = AudioDecoder16k.computeFrameRms(samples, FRAME_MS)
+            val splitFrames = BloodNativeBridge.findSplitPoints(
+                frameRms = frameRms,
+                frameMs = FRAME_MS,
+                minChunkMs = MIN_CHUNK_MS,
+                maxChunkMs = MAX_CHUNK_MS
+            ) ?: findSplitPointsJvm(frameRms, FRAME_MS, MIN_CHUNK_MS, MAX_CHUNK_MS)
+
+            val samplesPerFrame = (AudioDecoder16k.TARGET_SAMPLE_RATE * FRAME_MS) / 1000
+            val boundaries = buildList {
+                add(0)
+                splitFrames.forEach { f ->
+                    val idx = (f * samplesPerFrame).coerceIn(1, samples.size - 1)
+                    if (idx > last()) add(idx)
+                }
+                add(samples.size)
+            }
+
             val allSegments = mutableListOf<TranscriptSegment>()
-            var start = 0
-            while (start < samples.size) {
-                val end = (start + chunkSamples).coerceAtMost(samples.size)
+            for (b in 0 until boundaries.lastIndex) {
+                val start = boundaries[b]
+                val end = boundaries[b + 1]
                 val slice = samples.copyOfRange(start, end)
                 val offsetMs = (start.toLong() * 1000L) / AudioDecoder16k.TARGET_SAMPLE_RATE
                 val chunkDurMs = (slice.size.toLong() * 1000L) / AudioDecoder16k.TARGET_SAMPLE_RATE
@@ -91,12 +108,23 @@ class TinyAsrEngine(context: Context) : AsrEngine {
                         stream.acceptWaveform(slice, AudioDecoder16k.TARGET_SAMPLE_RATE)
                         rec.decode(stream)
                         val result = rec.getResult(stream)
-                        Log.i(TAG, "Chunk offset=${offsetMs}ms len=${chunkDurMs}ms text='${result.text}' tokens=${result.tokens.size}")
+                        val cleanedFallback = stripSenseVoiceTags(result.text)
+                        val cleanedTokens = result.tokens.map { tok ->
+                            if (tok.startsWith("<|") && tok.endsWith("|>")) "" else tok
+                        }
+                        Log.i(TAG, "Chunk offset=${offsetMs}ms len=${chunkDurMs}ms text='$cleanedFallback' tokens=${cleanedTokens.size}")
+                        val keepIndices = cleanedTokens.indices.filter { cleanedTokens[it].isNotEmpty() }
+                        val filteredTokens = keepIndices.map { cleanedTokens[it] }
+                        val filteredTs = if (result.timestamps.size >= result.tokens.size) {
+                            FloatArray(keepIndices.size) { idx -> result.timestamps[keepIndices[idx]] }
+                        } else {
+                            FloatArray(0)
+                        }
                         val built = TranscriptSegmentBuilder.buildSegments(
-                            tokens = result.tokens.toList(),
-                            timestampsSec = result.timestamps,
+                            tokens = filteredTokens,
+                            timestampsSec = filteredTs,
                             chunkOffsetMs = offsetMs,
-                            fallbackText = result.text,
+                            fallbackText = cleanedFallback,
                             chunkDurationMs = chunkDurMs
                         )
                         allSegments.addAll(built)
@@ -104,9 +132,8 @@ class TinyAsrEngine(context: Context) : AsrEngine {
                         stream.release()
                     }
                 }
-                start = end
             }
-            Log.i(TAG, "Transcription done: ${allSegments.size} segments")
+            Log.i(TAG, "SenseVoice transcription done: ${allSegments.size} segments")
             allSegments
         }
 
@@ -121,7 +148,42 @@ class TinyAsrEngine(context: Context) : AsrEngine {
 
     companion object {
         private const val TAG = "MalNoteASR"
-        private const val ASSET_DIR = "asr-ko"
-        private const val CHUNK_SECONDS = 28
+        private const val ASSET_DIR = "sensevoice-ko"
+        private const val FRAME_MS = 100
+        private const val MIN_CHUNK_MS = 18_000
+        private const val MAX_CHUNK_MS = 26_000
+        private val TAG_REGEX = Regex("""<\|[^|]*\|>""")
+
+        internal fun stripSenseVoiceTags(raw: String): String =
+            TAG_REGEX.replace(raw, "").trim().replace(Regex("\\s+"), " ")
+
+        internal fun findSplitPointsJvm(
+            frameRms: FloatArray,
+            frameMs: Int,
+            minChunkMs: Int,
+            maxChunkMs: Int
+        ): List<Int> {
+            val out = mutableListOf<Int>()
+            val n = frameRms.size
+            if (n <= 0 || frameMs <= 0 || maxChunkMs <= 0) return out
+            val minFrames = (minChunkMs / frameMs).coerceAtLeast(1)
+            val maxFrames = (maxChunkMs / frameMs).coerceAtLeast(minFrames)
+            var cursor = 0
+            while (cursor + maxFrames < n) {
+                val start = cursor + minFrames
+                val end = cursor + maxFrames
+                var bestIdx = end
+                var bestEnergy = frameRms[end]
+                for (i in start..end) {
+                    if (frameRms[i] < bestEnergy) {
+                        bestEnergy = frameRms[i]
+                        bestIdx = i
+                    }
+                }
+                out.add(bestIdx)
+                cursor = bestIdx
+            }
+            return out
+        }
     }
 }

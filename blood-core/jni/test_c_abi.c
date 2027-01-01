@@ -22,10 +22,24 @@ static void call_ok(const char *req, const char *expect_substr) {
     free(buf);
 }
 
+static void call_once_ok(const char *req, const char *expect_substr) {
+    size_t cap = 65536;
+    uint8_t *buf = (uint8_t *)malloc(cap + 1);
+    assert(buf != NULL);
+    int32_t r = malnote_dispatch_json((const uint8_t *)req, strlen(req), buf, cap);
+    assert(r >= 0);
+    buf[r] = '\0';
+    if (strstr((const char *)buf, expect_substr) == NULL) {
+        fprintf(stderr, "FAIL req=%s\n  got=%s\n  expect=%s\n", req, (const char *)buf, expect_substr);
+        exit(1);
+    }
+    free(buf);
+}
+
 int main(void) {
     blood_thread_enter();
 
-    assert(malnote_core_version() == 20000);
+    assert(malnote_core_version() == 20100);
     assert(malnote_time_of_day_from_hour(-1) == 3);
     assert(malnote_time_of_day_from_hour(10) == 1);
     double d = malnote_haversine_meters(37.4980, 127.0276, 37.4990, 127.0276);
@@ -47,6 +61,22 @@ int main(void) {
     call_ok("{\"op\":\"filter_notes\",\"notes\":[{\"id\":1,\"title\":\"병원 메모\",\"createdAtMillis\":1000,\"durationMs\":1000,\"timeOfDay\":1,\"placeLabel\":\"병원\",\"transcriptText\":\"예방접종\"},{\"id\":2,\"title\":\"집 메모\",\"createdAtMillis\":2000,\"durationMs\":1000,\"timeOfDay\":3,\"placeLabel\":\"집\",\"transcriptText\":\"우유\"}],\"filter\":{\"query\":\"예방접종\"}}", "\"ids\":[1]");
     call_ok("{\"op\":\"compute_day_counts\",\"notes\":[{\"id\":1,\"createdAtMillis\":1796432400000,\"title\":\"\",\"durationMs\":0,\"timeOfDay\":1,\"placeLabel\":\"\",\"transcriptText\":\"\"}],\"year\":2026,\"month\":12,\"tzOffsetMin\":540}", "\"counts\":{\"5\":1}");
     call_ok("{\"op\":\"summarize_places\",\"notes\":[{\"id\":1,\"createdAtMillis\":1000,\"title\":\"\",\"durationMs\":0,\"timeOfDay\":1,\"placeLabel\":\"집\",\"transcriptText\":\"\"},{\"id\":2,\"createdAtMillis\":2000,\"title\":\"\",\"durationMs\":0,\"timeOfDay\":1,\"placeLabel\":\"\",\"transcriptText\":\"\"}]}", "장소 미지정");
+
+    // Silence chunker test
+    call_ok("{\"op\":\"find_split_points\",\"frameRms\":[0.2,0.2,0.01,0.2,0.2,0.2],\"frameMs\":1000,\"minChunkMs\":1000,\"maxChunkMs\":3000}", "\"splits\":[2,5]");
+
+    // Blood bsqlite end-to-end CRUD smoke test (single-shot for mutating ops)
+    remove("/tmp/test_malnote.db");
+    call_once_ok("{\"op\":\"db_init\",\"dbPath\":\"/tmp/test_malnote.db\"}", "\"ok\":true");
+    call_once_ok("{\"op\":\"db_save_note\",\"dbPath\":\"/tmp/test_malnote.db\",\"note\":{\"title\":\"블러드DB 테스트\",\"createdAtMillis\":1796432400000,\"durationMs\":5000,\"timeOfDay\":\"MORNING\",\"placeLabel\":\"병원\",\"latitude\":37.5,\"longitude\":127.0,\"audioPath\":\"/tmp/x.m4a\",\"transcriptText\":\"\",\"source\":\"RECORDED\"},\"segments\":[{\"startMs\":0,\"endMs\":2000,\"text\":\"첫 문장\"},{\"startMs\":2500,\"endMs\":5000,\"text\":\"둘째 문장\"}]}", "\"id\":1");
+    call_ok("{\"op\":\"db_list_all\",\"dbPath\":\"/tmp/test_malnote.db\"}", "첫 문장 둘째 문장");
+    call_ok("{\"op\":\"db_list_segments\",\"dbPath\":\"/tmp/test_malnote.db\",\"noteId\":1}", "첫 문장");
+    call_once_ok("{\"op\":\"db_update_segment_text\",\"dbPath\":\"/tmp/test_malnote.db\",\"segmentId\":1,\"text\":\"수정됨\"}", "\"ok\":true");
+    call_ok("{\"op\":\"db_list_all\",\"dbPath\":\"/tmp/test_malnote.db\"}", "수정됨 둘째 문장");
+    call_once_ok("{\"op\":\"db_upsert_place_alias\",\"dbPath\":\"/tmp/test_malnote.db\",\"label\":\"집\",\"latitude\":37.5,\"longitude\":127.0,\"radiusMeters\":150}", "\"id\":1");
+    call_once_ok("{\"op\":\"db_delete_note\",\"dbPath\":\"/tmp/test_malnote.db\",\"noteId\":1}", "/tmp/x.m4a");
+    call_ok("{\"op\":\"db_list_segments\",\"dbPath\":\"/tmp/test_malnote.db\",\"noteId\":1}", "\"segments\":[]");
+    remove("/tmp/test_malnote.db");
 
     // Verify malformed JSON returns -1 cleanly
     uint8_t out[64];

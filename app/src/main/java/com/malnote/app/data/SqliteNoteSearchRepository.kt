@@ -21,12 +21,17 @@ import java.io.File
 
 class SqliteNoteSearchRepository(context: Context) : NoteSearchRepository {
 
-    private val dbHelper = MalNoteDatabaseHelper(context.applicationContext)
+    private val appContext = context.applicationContext
+    private val dbPath: String = appContext.getDatabasePath(MalNoteDatabaseHelper.DB_NAME).apply {
+        parentFile?.mkdirs()
+    }.absolutePath
+    private val dbHelper = MalNoteDatabaseHelper(appContext)
     private val notesFlow = MutableStateFlow<List<VoiceNote>>(emptyList())
     private val aliasesFlow = MutableStateFlow<List<PlaceAlias>>(emptyList())
     private val segmentsVersion = MutableStateFlow(0L)
 
     init {
+        com.malnote.app.bridge.BloodNativeBridge.dbInit(dbPath)
         refreshCaches()
     }
 
@@ -48,6 +53,11 @@ class SqliteNoteSearchRepository(context: Context) : NoteSearchRepository {
 
     override suspend fun saveNote(note: VoiceNote, segments: List<TranscriptSegment>): Long =
         withContext(Dispatchers.IO) {
+            com.malnote.app.bridge.BloodNativeBridge.dbSaveNote(dbPath, note, segments)?.let { id ->
+                refreshCaches()
+                segmentsVersion.value += 1L
+                return@withContext id
+            }
             val db = dbHelper.writableDatabase
             val fullText = if (note.transcriptText.isNotBlank()) {
                 note.transcriptText
@@ -102,6 +112,10 @@ class SqliteNoteSearchRepository(context: Context) : NoteSearchRepository {
 
     suspend fun updateNoteMeta(noteId: Long, title: String, placeLabel: String) =
         withContext(Dispatchers.IO) {
+            if (com.malnote.app.bridge.BloodNativeBridge.dbUpdateNoteMeta(dbPath, noteId, title, placeLabel) == true) {
+                refreshCaches()
+                return@withContext
+            }
             val db = dbHelper.writableDatabase
             val cv = ContentValues().apply {
                 put("title", title.trim().ifBlank { "새 말노트" })
@@ -113,6 +127,11 @@ class SqliteNoteSearchRepository(context: Context) : NoteSearchRepository {
 
     override suspend fun updateSegmentText(segmentId: Long, newText: String) =
         withContext(Dispatchers.IO) {
+            if (com.malnote.app.bridge.BloodNativeBridge.dbUpdateSegmentText(dbPath, segmentId, newText) == true) {
+                refreshCaches()
+                segmentsVersion.value += 1L
+                return@withContext
+            }
             val db = dbHelper.writableDatabase
             var ownerNoteId = -1L
             db.beginTransaction()
@@ -145,6 +164,11 @@ class SqliteNoteSearchRepository(context: Context) : NoteSearchRepository {
         segments: List<TranscriptSegment>,
         newTitle: String? = null
     ) = withContext(Dispatchers.IO) {
+        if (com.malnote.app.bridge.BloodNativeBridge.dbReplaceSegments(dbPath, noteId, segments, newTitle) == true) {
+            refreshCaches()
+            segmentsVersion.value += 1L
+            return@withContext
+        }
         val db = dbHelper.writableDatabase
         val fullText = segments.map { it.text.trim() }.filter { it.isNotEmpty() }.joinToString(" ")
         db.beginTransaction()
@@ -176,6 +200,11 @@ class SqliteNoteSearchRepository(context: Context) : NoteSearchRepository {
 
     suspend fun addSegment(noteId: Long, startMs: Long, endMs: Long, text: String) =
         withContext(Dispatchers.IO) {
+            if (com.malnote.app.bridge.BloodNativeBridge.dbAddSegment(dbPath, noteId, startMs, endMs, text) == true) {
+                refreshCaches()
+                segmentsVersion.value += 1L
+                return@withContext
+            }
             val db = dbHelper.writableDatabase
             db.beginTransaction()
             try {
@@ -202,6 +231,10 @@ class SqliteNoteSearchRepository(context: Context) : NoteSearchRepository {
 
     override suspend fun upsertPlaceAlias(alias: PlaceAlias): Long =
         withContext(Dispatchers.IO) {
+            com.malnote.app.bridge.BloodNativeBridge.dbUpsertPlaceAlias(dbPath, alias)?.let { id ->
+                refreshCaches()
+                return@withContext id
+            }
             val db = dbHelper.writableDatabase
             val cv = ContentValues().apply {
                 put("label", alias.label.trim())
@@ -220,12 +253,26 @@ class SqliteNoteSearchRepository(context: Context) : NoteSearchRepository {
         }
 
     suspend fun deletePlaceAlias(aliasId: Long) = withContext(Dispatchers.IO) {
+        if (com.malnote.app.bridge.BloodNativeBridge.dbDeletePlaceAlias(dbPath, aliasId) == true) {
+            refreshCaches()
+            return@withContext
+        }
         val db = dbHelper.writableDatabase
         db.delete(MalNoteDatabaseHelper.TABLE_PLACE_ALIASES, "id = ?", arrayOf(aliasId.toString()))
         refreshCaches()
     }
 
     override suspend fun deleteNote(noteId: Long) = withContext(Dispatchers.IO) {
+        com.malnote.app.bridge.BloodNativeBridge.dbDeleteNote(dbPath, noteId)?.let { del ->
+            if (del.deleted) {
+                if (!del.audioPath.isNullOrBlank()) {
+                    runCatching { File(del.audioPath).delete() }
+                }
+                refreshCaches()
+                segmentsVersion.value += 1L
+                return@withContext
+            }
+        }
         val db = dbHelper.writableDatabase
         var audioPath: String? = null
         db.rawQuery(
@@ -243,6 +290,11 @@ class SqliteNoteSearchRepository(context: Context) : NoteSearchRepository {
     }
 
     private fun refreshCaches() {
+        com.malnote.app.bridge.BloodNativeBridge.dbListAll(dbPath)?.let { snap ->
+            notesFlow.value = snap.notes
+            aliasesFlow.value = snap.aliases
+            return
+        }
         val db = dbHelper.readableDatabase
         val notes = mutableListOf<VoiceNote>()
         db.rawQuery(
@@ -295,6 +347,7 @@ class SqliteNoteSearchRepository(context: Context) : NoteSearchRepository {
         noteId: Long,
         db: SQLiteDatabase = dbHelper.readableDatabase
     ): List<TranscriptSegment> {
+        com.malnote.app.bridge.BloodNativeBridge.dbListSegments(dbPath, noteId)?.let { return it }
         val result = mutableListOf<TranscriptSegment>()
         db.rawQuery(
             "SELECT id, note_id, start_ms, end_ms, text FROM ${MalNoteDatabaseHelper.TABLE_SEGMENTS} WHERE note_id = ? ORDER BY start_ms ASC, id ASC",

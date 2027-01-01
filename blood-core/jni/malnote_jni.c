@@ -66,7 +66,7 @@ Java_com_malnote_app_bridge_BloodNativeBridge_nativeDispatchJson(
         return NULL;
     }
 
-    size_t cap = 4096;
+    size_t cap = 65536;
     uint8_t *outBuf = (uint8_t *)malloc(cap);
     if (outBuf == NULL) {
         (*env)->ReleaseByteArrayElements(env, requestBytes, reqPtr, JNI_ABORT);

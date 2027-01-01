@@ -154,7 +154,7 @@ fn parse_f32_array(c: std.json.Cursor, key: str) -> Vec<f32> fails { std.json.Ba
     out
 }
 
-pub fn dispatch_json_bytes(req: [u8]) -> Option<std.bytes.Bytes> {
+pub fn dispatch_json_bytes(req: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
     let res: Option<Option<std.bytes.Bytes>> = try dispatch_json_inner(req)
     match res {
         .Some(inner) => inner,
@@ -162,7 +162,7 @@ pub fn dispatch_json_bytes(req: [u8]) -> Option<std.bytes.Bytes> {
     }
 }
 
-fn dispatch_json_inner(req: [u8]) -> Option<std.bytes.Bytes> fails { std.json.Bad } {
+fn dispatch_json_inner(req: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { std.json.Bad } {
     let root = std.json.Cursor.new(req)
     let op = root.field("op")?.as_str()?
     let out = std.bytes.Bytes.new()
@@ -350,6 +350,210 @@ fn dispatch_json_inner(req: [u8]) -> Option<std.bytes.Bytes> fails { std.json.Ba
         out.push_str("]}")
         return .Some(out)
     }
+    if op == "find_split_points" {
+        let rms = parse_f32_array(root, "frameRms")?
+        let frame_ms = root.i64_or("frameMs", 100i64)?.to_i32()
+        let min_ms = root.i64_or("minChunkMs", 18000i64)?.to_i32()
+        let max_ms = root.i64_or("maxChunkMs", 26000i64)?.to_i32()
+        let splits = malnote_core.audio.find_silence_split_points(rms, frame_ms, min_ms, max_ms)
+        out.push_str("{\"splits\":[")
+        for i in 0u64..splits.len() {
+            if i > 0u64 { out.push_str(",") }
+            out.push_i64(splits[i].to_i64())
+        }
+        out.push_str("]}")
+        return .Some(out)
+    }
+    if op == "db_init" {
+        let db_path = root.field("dbPath")?.as_str()?
+        let ok = malnote_core.db.db_init(db_path)
+        out.push_str(if ok { "{\"ok\":true}" } else { "{\"ok\":false}" })
+        return .Some(out)
+    }
+    if op == "db_list_all" {
+        let db_path = root.field("dbPath")?.as_str()?
+        let snap_opt = malnote_core.db.db_list_all(db_path)
+        let .Some(snap) = snap_opt else { return .None }
+        out.push_str("{\"notes\":[")
+        for i in 0u64..snap.notes.len() {
+            if i > 0u64 { out.push_str(",") }
+            let n = snap.notes[i]
+            out.push_str("{\"id\":")
+            out.push_i64(n.id)
+            out.push_str(",\"title\":")
+            push_json_str(mut out, n.title)
+            out.push_str(",\"createdAtMillis\":")
+            out.push_i64(n.created_at_ms)
+            out.push_str(",\"durationMs\":")
+            out.push_i64(n.duration_ms)
+            out.push_str(",\"timeOfDay\":")
+            push_json_str(mut out, n.time_of_day)
+            out.push_str(",\"placeLabel\":")
+            push_json_str(mut out, n.place_label)
+            out.push_str(",\"latitude\":")
+            match n.latitude {
+                .Some(lat) => {
+                    let s = ""
+                    std.text.push_f64_shortest(mut s, lat)
+                    out.push_str(s)
+                },
+                .None => out.push_str("null")
+            }
+            out.push_str(",\"longitude\":")
+            match n.longitude {
+                .Some(lon) => {
+                    let s = ""
+                    std.text.push_f64_shortest(mut s, lon)
+                    out.push_str(s)
+                },
+                .None => out.push_str("null")
+            }
+            out.push_str(",\"audioPath\":")
+            push_json_str(mut out, n.audio_path)
+            out.push_str(",\"transcriptText\":")
+            push_json_str(mut out, n.transcript_text)
+            out.push_str(",\"source\":")
+            push_json_str(mut out, n.source)
+            out.push_str("}")
+        }
+        out.push_str("],\"aliases\":[")
+        for i in 0u64..snap.aliases.len() {
+            if i > 0u64 { out.push_str(",") }
+            let a = snap.aliases[i]
+            out.push_str("{\"id\":")
+            out.push_i64(a.id)
+            out.push_str(",\"label\":")
+            push_json_str(mut out, a.label)
+            out.push_str(",\"latitude\":")
+            let lat_s = ""
+            std.text.push_f64_shortest(mut lat_s, a.latitude)
+            out.push_str(lat_s)
+            out.push_str(",\"longitude\":")
+            let lon_s = ""
+            std.text.push_f64_shortest(mut lon_s, a.longitude)
+            out.push_str(lon_s)
+            out.push_str(",\"radiusMeters\":")
+            let rad_s = ""
+            std.text.push_f64_shortest(mut rad_s, a.radius_meters)
+            out.push_str(rad_s)
+            out.push_str("}")
+        }
+        out.push_str("]}")
+        return .Some(out)
+    }
+    if op == "db_list_segments" {
+        let db_path = root.field("dbPath")?.as_str()?
+        let note_id = root.i64_or("noteId", 0i64)?
+        let segs_opt = malnote_core.db.db_list_segments(db_path, note_id)
+        let .Some(segs) = segs_opt else { return .None }
+        out.push_str("{\"segments\":[")
+        for i in 0u64..segs.len() {
+            if i > 0u64 { out.push_str(",") }
+            let s = segs[i]
+            out.push_str("{\"id\":")
+            out.push_i64(s.id)
+            out.push_str(",\"noteId\":")
+            out.push_i64(s.note_id)
+            out.push_str(",\"startMs\":")
+            out.push_i64(s.start_ms)
+            out.push_str(",\"endMs\":")
+            out.push_i64(s.end_ms)
+            out.push_str(",\"text\":")
+            push_json_str(mut out, s.text)
+            out.push_str("}")
+        }
+        out.push_str("]}")
+        return .Some(out)
+    }
+    if op == "db_save_note" {
+        let db_path = root.field("dbPath")?.as_str()?
+        let nc = root.field("note")?
+        let title = nc.str_or("title", "")?
+        let created = nc.i64_or("createdAtMillis", 0i64)?
+        let duration = nc.i64_or("durationMs", 0i64)?
+        let tod = nc.str_or("timeOfDay", "MORNING")?
+        let place = nc.str_or("placeLabel", "장소 미지정")?
+        let lat = nc.opt_f64("latitude")?
+        let lon = nc.opt_f64("longitude")?
+        let audio_path = nc.str_or("audioPath", "")?
+        let transcript = nc.str_or("transcriptText", "")?
+        let source = nc.str_or("source", "RECORDED")?
+        let segs = parse_segments_array(root, "segments")?
+        let id_opt = malnote_core.db.db_save_note(db_path, title, created, duration, tod, place, lat, lon, audio_path, transcript, source, segs)
+        let .Some(id) = id_opt else { return .None }
+        out.push_str("{\"id\":")
+        out.push_i64(id)
+        out.push_str("}")
+        return .Some(out)
+    }
+    if op == "db_update_note_meta" {
+        let db_path = root.field("dbPath")?.as_str()?
+        let note_id = root.i64_or("noteId", 0i64)?
+        let title = root.str_or("title", "")?
+        let place = root.str_or("placeLabel", "")?
+        let ok = malnote_core.db.db_update_note_meta(db_path, note_id, title, place)
+        out.push_str(if ok { "{\"ok\":true}" } else { "{\"ok\":false}" })
+        return .Some(out)
+    }
+    if op == "db_update_segment_text" {
+        let db_path = root.field("dbPath")?.as_str()?
+        let seg_id = root.i64_or("segmentId", 0i64)?
+        let text = root.str_or("text", "")?
+        let ok = malnote_core.db.db_update_segment_text(db_path, seg_id, text)
+        out.push_str(if ok { "{\"ok\":true}" } else { "{\"ok\":false}" })
+        return .Some(out)
+    }
+    if op == "db_replace_segments" {
+        let db_path = root.field("dbPath")?.as_str()?
+        let note_id = root.i64_or("noteId", 0i64)?
+        let segs = parse_segments_array(root, "segments")?
+        let new_title = root.opt_str("newTitle")?
+        let ok = malnote_core.db.db_replace_segments(db_path, note_id, segs, new_title)
+        out.push_str(if ok { "{\"ok\":true}" } else { "{\"ok\":false}" })
+        return .Some(out)
+    }
+    if op == "db_add_segment" {
+        let db_path = root.field("dbPath")?.as_str()?
+        let note_id = root.i64_or("noteId", 0i64)?
+        let start_ms = root.i64_or("startMs", 0i64)?
+        let end_ms = root.i64_or("endMs", 0i64)?
+        let text = root.str_or("text", "")?
+        let ok = malnote_core.db.db_add_segment(db_path, note_id, start_ms, end_ms, text)
+        out.push_str(if ok { "{\"ok\":true}" } else { "{\"ok\":false}" })
+        return .Some(out)
+    }
+    if op == "db_delete_note" {
+        let db_path = root.field("dbPath")?.as_str()?
+        let note_id = root.i64_or("noteId", 0i64)?
+        let res = malnote_core.db.db_delete_note(db_path, note_id)
+        out.push_str(if res.deleted { "{\"ok\":true,\"audioPath\":" } else { "{\"ok\":false,\"audioPath\":" })
+        match res.audio_path {
+            .Some(ap) => push_json_str(mut out, ap),
+            .None => out.push_str("null")
+        }
+        out.push_str("}")
+        return .Some(out)
+    }
+    if op == "db_upsert_place_alias" {
+        let db_path = root.field("dbPath")?.as_str()?
+        let label = root.str_or("label", "")?
+        let lat = root.f64_or("latitude", 0.0f64)?
+        let lon = root.f64_or("longitude", 0.0f64)?
+        let rad = root.f64_or("radiusMeters", 150.0f64)?
+        let id_opt = malnote_core.db.db_upsert_place_alias(db_path, label, lat, lon, rad)
+        let .Some(id) = id_opt else { return .None }
+        out.push_str("{\"id\":")
+        out.push_i64(id)
+        out.push_str("}")
+        return .Some(out)
+    }
+    if op == "db_delete_place_alias" {
+        let db_path = root.field("dbPath")?.as_str()?
+        let alias_id = root.i64_or("aliasId", 0i64)?
+        let ok = malnote_core.db.db_delete_place_alias(db_path, alias_id)
+        out.push_str(if ok { "{\"ok\":true}" } else { "{\"ok\":false}" })
+        return .Some(out)
+    }
 
     .None
 }
@@ -360,7 +564,7 @@ fn dispatch_json_inner(req: [u8]) -> Option<std.bytes.Bytes> fails { std.json.Ba
 /// - Returns -1: malformed JSON or unknown `op`.
 @export("malnote_dispatch_json")
 pub fn export_dispatch_json(req: [u8], mut out: [u8]) -> i32 {
-    let maybe = dispatch_json_bytes(req)
+    let maybe = provide { std.sys.Host } { dispatch_json_bytes(req) }
     let .Some(resp) = maybe else { return -1i32 }
     let needed = resp.len()
     if needed > 2147483640u64 {

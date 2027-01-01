@@ -16,3 +16,4 @@ local.properties
 app/libs/*.aar
 app/src/main/assets/asr-ko/*.onnx
 app/src/main/assets/tinyasr-ko/*.onnx
+app/src/main/assets/sensevoice-ko/*.onnx

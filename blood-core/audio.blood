@@ -1,0 +1,41 @@
+namespace malnote_core.audio
+
+/// Scans `[min_chunk_ms, max_chunk_ms]` windows over `frame_rms` (each element = `frame_ms` ms)
+/// and returns frame indices representing natural quiet pause split points.
+pub fn find_silence_split_points(
+    frame_rms: [f32],
+    frame_ms: i32,
+    min_chunk_ms: i32,
+    max_chunk_ms: i32
+) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let n = frame_rms.len().to_i32()
+    if n <= 0i32 || frame_ms <= 0i32 || max_chunk_ms <= 0i32 {
+        return out
+    }
+    let min_frames_raw = min_chunk_ms / frame_ms
+    let min_frames = if min_frames_raw < 1i32 { 1i32 } else { min_frames_raw }
+    let max_frames_raw = max_chunk_ms / frame_ms
+    let max_frames = if max_frames_raw < min_frames { min_frames } else { max_frames_raw }
+
+    let cursor = 0i32
+    loop {
+        if cursor + max_frames >= n {
+            break
+        }
+        let search_start = cursor + min_frames
+        let search_end = cursor + max_frames
+        let best_idx = search_end
+        let best_energy = frame_rms[search_end.to_u64()]
+        for i in search_start.to_u64()..=search_end.to_u64() {
+            let e = frame_rms[i]
+            if e < best_energy {
+                best_energy = e
+                best_idx = i.to_i32()
+            }
+        }
+        out.push(best_idx)
+        cursor = best_idx
+    }
+    out
+}

@@ -41,7 +41,7 @@ object BloodNativeBridge {
             val maj = coreVersionCode / 10000
             val min = (coreVersionCode % 10000) / 100
             val pat = coreVersionCode % 100
-            "Blood 0.0.30 Native (v$maj.$min.$pat)"
+            "Blood 0.0.30 Native + SQLite (v$maj.$min.$pat)"
         } else {
             "JVM Fallback"
         }
@@ -293,4 +293,222 @@ object BloodNativeBridge {
                 )
             }
         }
+
+    fun findSplitPoints(
+        frameRms: FloatArray,
+        frameMs: Int,
+        minChunkMs: Int,
+        maxChunkMs: Int
+    ): List<Int>? {
+        if (!isNativeActive) return null
+        val arr = JSONArray().apply { frameRms.forEach { put(it.toDouble()) } }
+        val resp = dispatch(
+            JSONObject()
+                .put("op", "find_split_points")
+                .put("frameRms", arr)
+                .put("frameMs", frameMs)
+                .put("minChunkMs", minChunkMs)
+                .put("maxChunkMs", maxChunkMs)
+        ) ?: return null
+        val splits = resp.optJSONArray("splits") ?: return null
+        return buildList(splits.length()) {
+            for (i in 0 until splits.length()) add(splits.getInt(i))
+        }
+    }
+
+    // ---- Blood bsqlite SQLite 3 Persistence Layer (Phase 2, v2.1.0) ----
+
+    data class DbSnapshotData(
+        val notes: List<VoiceNote>,
+        val aliases: List<PlaceAlias>
+    )
+
+    data class DbDeleteNoteData(
+        val deleted: Boolean,
+        val audioPath: String?
+    )
+
+    fun dbInit(dbPath: String): Boolean? =
+        if (!isNativeActive) null
+        else dispatch(JSONObject().put("op", "db_init").put("dbPath", dbPath))?.optBoolean("ok")
+
+    fun dbListAll(dbPath: String): DbSnapshotData? {
+        if (!isNativeActive) return null
+        val resp = dispatch(JSONObject().put("op", "db_list_all").put("dbPath", dbPath)) ?: return null
+        val notesArr = resp.optJSONArray("notes") ?: return null
+        val aliasesArr = resp.optJSONArray("aliases") ?: return null
+        val notes = buildList(notesArr.length()) {
+            for (i in 0 until notesArr.length()) {
+                val o = notesArr.getJSONObject(i)
+                val tod = runCatching { TimeOfDayBucket.valueOf(o.optString("timeOfDay")) }
+                    .getOrDefault(TimeOfDayBucket.MORNING)
+                val src = runCatching { NoteSource.valueOf(o.optString("source")) }
+                    .getOrDefault(NoteSource.RECORDED)
+                add(
+                    VoiceNote(
+                        id = o.optLong("id"),
+                        title = o.optString("title"),
+                        createdAtMillis = o.optLong("createdAtMillis"),
+                        durationMs = o.optLong("durationMs"),
+                        timeOfDay = tod,
+                        placeLabel = o.optString("placeLabel"),
+                        latitude = if (o.isNull("latitude")) null else o.optDouble("latitude"),
+                        longitude = if (o.isNull("longitude")) null else o.optDouble("longitude"),
+                        audioPath = o.optString("audioPath"),
+                        transcriptText = o.optString("transcriptText"),
+                        source = src
+                    )
+                )
+            }
+        }
+        val aliases = buildList(aliasesArr.length()) {
+            for (i in 0 until aliasesArr.length()) {
+                val o = aliasesArr.getJSONObject(i)
+                add(
+                    PlaceAlias(
+                        id = o.optLong("id"),
+                        label = o.optString("label"),
+                        latitude = o.optDouble("latitude"),
+                        longitude = o.optDouble("longitude"),
+                        radiusMeters = o.optDouble("radiusMeters", 150.0)
+                    )
+                )
+            }
+        }
+        return DbSnapshotData(notes = notes, aliases = aliases)
+    }
+
+    fun dbListSegments(dbPath: String, noteId: Long): List<TranscriptSegment>? {
+        if (!isNativeActive) return null
+        val resp = dispatch(
+            JSONObject()
+                .put("op", "db_list_segments")
+                .put("dbPath", dbPath)
+                .put("noteId", noteId)
+        ) ?: return null
+        val arr = resp.optJSONArray("segments") ?: return null
+        return buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    TranscriptSegment(
+                        id = o.optLong("id"),
+                        noteId = o.optLong("noteId"),
+                        startMs = o.optLong("startMs"),
+                        endMs = o.optLong("endMs"),
+                        text = o.optString("text")
+                    )
+                )
+            }
+        }
+    }
+
+    fun dbSaveNote(dbPath: String, note: VoiceNote, segments: List<TranscriptSegment>): Long? {
+        if (!isNativeActive) return null
+        val noteObj = JSONObject()
+            .put("title", note.title)
+            .put("createdAtMillis", note.createdAtMillis)
+            .put("durationMs", note.durationMs)
+            .put("timeOfDay", note.timeOfDay.name)
+            .put("placeLabel", note.placeLabel)
+            .put("audioPath", note.audioPath)
+            .put("transcriptText", note.transcriptText)
+            .put("source", note.source.name)
+        if (note.latitude != null) noteObj.put("latitude", note.latitude) else noteObj.put("latitude", JSONObject.NULL)
+        if (note.longitude != null) noteObj.put("longitude", note.longitude) else noteObj.put("longitude", JSONObject.NULL)
+        val resp = dispatch(
+            JSONObject()
+                .put("op", "db_save_note")
+                .put("dbPath", dbPath)
+                .put("note", noteObj)
+                .put("segments", segmentsToJson(segments))
+        ) ?: return null
+        return if (resp.has("id")) resp.optLong("id") else null
+    }
+
+    fun dbUpdateNoteMeta(dbPath: String, noteId: Long, title: String, placeLabel: String): Boolean? =
+        if (!isNativeActive) null
+        else dispatch(
+            JSONObject()
+                .put("op", "db_update_note_meta")
+                .put("dbPath", dbPath)
+                .put("noteId", noteId)
+                .put("title", title)
+                .put("placeLabel", placeLabel)
+        )?.optBoolean("ok")
+
+    fun dbUpdateSegmentText(dbPath: String, segmentId: Long, newText: String): Boolean? =
+        if (!isNativeActive) null
+        else dispatch(
+            JSONObject()
+                .put("op", "db_update_segment_text")
+                .put("dbPath", dbPath)
+                .put("segmentId", segmentId)
+                .put("text", newText)
+        )?.optBoolean("ok")
+
+    fun dbReplaceSegments(
+        dbPath: String,
+        noteId: Long,
+        segments: List<TranscriptSegment>,
+        newTitle: String?
+    ): Boolean? {
+        if (!isNativeActive) return null
+        val req = JSONObject()
+            .put("op", "db_replace_segments")
+            .put("dbPath", dbPath)
+            .put("noteId", noteId)
+            .put("segments", segmentsToJson(segments))
+        if (!newTitle.isNullOrBlank()) req.put("newTitle", newTitle)
+        return dispatch(req)?.optBoolean("ok")
+    }
+
+    fun dbAddSegment(dbPath: String, noteId: Long, startMs: Long, endMs: Long, text: String): Boolean? =
+        if (!isNativeActive) null
+        else dispatch(
+            JSONObject()
+                .put("op", "db_add_segment")
+                .put("dbPath", dbPath)
+                .put("noteId", noteId)
+                .put("startMs", startMs)
+                .put("endMs", endMs)
+                .put("text", text)
+        )?.optBoolean("ok")
+
+    fun dbDeleteNote(dbPath: String, noteId: Long): DbDeleteNoteData? {
+        if (!isNativeActive) return null
+        val resp = dispatch(
+            JSONObject()
+                .put("op", "db_delete_note")
+                .put("dbPath", dbPath)
+                .put("noteId", noteId)
+        ) ?: return null
+        return DbDeleteNoteData(
+            deleted = resp.optBoolean("ok"),
+            audioPath = if (resp.isNull("audioPath")) null else resp.optString("audioPath")
+        )
+    }
+
+    fun dbUpsertPlaceAlias(dbPath: String, alias: PlaceAlias): Long? {
+        if (!isNativeActive) return null
+        val resp = dispatch(
+            JSONObject()
+                .put("op", "db_upsert_place_alias")
+                .put("dbPath", dbPath)
+                .put("label", alias.label)
+                .put("latitude", alias.latitude)
+                .put("longitude", alias.longitude)
+                .put("radiusMeters", alias.radiusMeters)
+        ) ?: return null
+        return if (resp.has("id")) resp.optLong("id") else null
+    }
+
+    fun dbDeletePlaceAlias(dbPath: String, aliasId: Long): Boolean? =
+        if (!isNativeActive) null
+        else dispatch(
+            JSONObject()
+                .put("op", "db_delete_place_alias")
+                .put("dbPath", dbPath)
+                .put("aliasId", aliasId)
+        )?.optBoolean("ok")
 }

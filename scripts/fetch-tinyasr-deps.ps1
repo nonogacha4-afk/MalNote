@@ -5,11 +5,14 @@ param(
 $ErrorActionPreference = "Stop"
 
 $libsDir = Join-Path $ProjectRoot "app\libs"
-$modelDir = Join-Path $ProjectRoot "app\src\main\assets\asr-ko"
-$oldDir = Join-Path $ProjectRoot "app\src\main\assets\tinyasr-ko"
-if (Test-Path $oldDir) {
-    Remove-Item $oldDir -Recurse -Force
-    Write-Output "Removed legacy incompatible model dir: $oldDir"
+$modelDir = Join-Path $ProjectRoot "app\src\main\assets\sensevoice-ko"
+
+foreach ($legacy in @("app\src\main\assets\tinyasr-ko", "app\src\main\assets\asr-ko")) {
+    $oldDir = Join-Path $ProjectRoot $legacy
+    if (Test-Path $oldDir) {
+        Remove-Item $oldDir -Recurse -Force
+        Write-Output "Removed legacy model dir: $oldDir"
+    }
 }
 New-Item -ItemType Directory -Force -Path $libsDir, $modelDir | Out-Null
 
@@ -21,7 +24,12 @@ function Get-IfMissing {
     }
     Write-Output "Downloading $OutPath ..."
     $tmp = "$OutPath.part"
-    Invoke-WebRequest -Uri $Url -OutFile $tmp -UseBasicParsing
+    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    curl.exe -fL --retry 3 -o $tmp $Url
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        throw "curl failed ($LASTEXITCODE): $Url"
+    }
     $len = (Get-Item $tmp).Length
     if ($len -lt $MinBytes) {
         Remove-Item $tmp -Force -ErrorAction SilentlyContinue
@@ -36,10 +44,8 @@ Get-IfMissing `
     -OutPath (Join-Path $libsDir "sherpa-onnx-2.0.4.aar") `
     -MinBytes 20000000
 
-$hfBase = "https://huggingface.co/k2-fsa/sherpa-onnx-zipformer-korean-2024-06-24/resolve/main"
-Get-IfMissing -Url "$hfBase/encoder-epoch-99-avg-1.int8.onnx" -OutPath (Join-Path $modelDir "encoder-epoch-99-avg-1.int8.onnx") -MinBytes 50000000
-Get-IfMissing -Url "$hfBase/decoder-epoch-99-avg-1.int8.onnx" -OutPath (Join-Path $modelDir "decoder-epoch-99-avg-1.int8.onnx") -MinBytes 1000000
-Get-IfMissing -Url "$hfBase/joiner-epoch-99-avg-1.int8.onnx"  -OutPath (Join-Path $modelDir "joiner-epoch-99-avg-1.int8.onnx")  -MinBytes 1000000
-Get-IfMissing -Url "$hfBase/tokens.txt"                       -OutPath (Join-Path $modelDir "tokens.txt")                       -MinBytes 10000
+$hfBase = "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main"
+Get-IfMissing -Url "$hfBase/model.int8.onnx" -OutPath (Join-Path $modelDir "model.int8.onnx") -MinBytes 150000000
+Get-IfMissing -Url "$hfBase/tokens.txt"      -OutPath (Join-Path $modelDir "tokens.txt")      -MinBytes 100000
 
-Write-Output "All sherpa-onnx 2.0.4 compatible Korean ASR dependencies ready."
+Write-Output "All SenseVoiceSmall INT8 Korean ASR dependencies ready."

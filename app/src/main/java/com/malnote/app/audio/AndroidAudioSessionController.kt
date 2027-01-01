@@ -57,22 +57,10 @@ class AndroidAudioSessionController(context: Context) : AudioSessionController {
 
             val dir = File(appContext.filesDir, "recordings").apply { mkdirs() }
             val outFile = File(dir, "malnote_${System.currentTimeMillis()}.m4a")
-            val mr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                MediaRecorder(appContext)
-            } else {
-                @Suppress("DEPRECATION")
-                MediaRecorder()
-            }
-            mr.apply {
-                setAudioSource(MediaRecorder.AudioSource.MIC)
-                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                setAudioSamplingRate(44_100)
-                setAudioEncodingBitRate(64_000)
-                setOutputFile(outFile.absolutePath)
-                prepare()
-                start()
-            }
+            val mr = createConfiguredRecorder(outFile, MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                ?: createConfiguredRecorder(outFile, MediaRecorder.AudioSource.MIC)
+                ?: error("마이크를 초기화하지 못했어요")
+            mr.start()
             recorder = mr
             recordingFile = outFile
             accumulatedMs = 0L
@@ -96,6 +84,28 @@ class AndroidAudioSessionController(context: Context) : AudioSessionController {
                 errorMessage = "마이크를 시작하지 못했어요: ${err.message ?: "권한을 확인해 주세요"}"
             )
         }
+    }
+
+    private fun createConfiguredRecorder(outFile: File, audioSource: Int): MediaRecorder? {
+        val mr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            MediaRecorder(appContext)
+        } else {
+            @Suppress("DEPRECATION")
+            MediaRecorder()
+        }
+        return runCatching {
+            mr.apply {
+                setAudioSource(audioSource)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setAudioSamplingRate(16_000)
+                setAudioEncodingBitRate(48_000)
+                setOutputFile(outFile.absolutePath)
+                prepare()
+            }
+        }.onFailure {
+            runCatching { mr.release() }
+        }.getOrNull()
     }
 
     fun pauseRecording() {
