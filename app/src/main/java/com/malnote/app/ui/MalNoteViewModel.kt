@@ -12,11 +12,13 @@ import com.malnote.app.BuildConfig
 import com.malnote.app.audio.AndroidAudioSessionController
 import com.malnote.app.audio.AudioImportHelper
 import com.malnote.app.audio.TinyAsrEngine
+import com.malnote.app.audio.WhisperPackManager
 import com.malnote.app.data.AndroidPlaceResolver
 import com.malnote.app.data.AppUpdater
 import com.malnote.app.data.ReleaseInfo
 import com.malnote.app.data.ResolvedPlace
 import com.malnote.app.data.SqliteNoteSearchRepository
+import com.malnote.app.domain.AsrModelMode
 import com.malnote.app.domain.AudioSessionState
 import com.malnote.app.domain.DownloadProgressSnapshot
 import com.malnote.app.domain.MalNoteTab
@@ -51,6 +53,13 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+sealed interface WhisperPackUiState {
+    data object NotInstalled : WhisperPackUiState
+    data class Downloading(val snapshot: DownloadProgressSnapshot) : WhisperPackUiState
+    data class Installed(val sizeBytes: Long) : WhisperPackUiState
+    data class Error(val message: String) : WhisperPackUiState
+}
+
 sealed interface UpdateUiState {
     data object Idle : UpdateUiState
     data object Checking : UpdateUiState
@@ -76,6 +85,7 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     val audioController = AndroidAudioSessionController(appContext)
     private val placeResolver = AndroidPlaceResolver(appContext) { repository.getPlaceAliasesSnapshot() }
     private val asrEngine = TinyAsrEngine(appContext)
+    private val whisperPackManager = WhisperPackManager(appContext)
 
     private val _transcribingNoteIds = MutableStateFlow<Set<Long>>(emptySet())
     val transcribingNoteIds: StateFlow<Set<Long>> = _transcribingNoteIds.asStateFlow()
@@ -145,6 +155,30 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     )
     val themePreference: StateFlow<ThemePreference> = _themePreference.asStateFlow()
 
+    private val _asrMode = MutableStateFlow(
+        runCatching {
+            val saved = AsrModelMode.valueOf(
+                prefs.getString("asr_mode", AsrModelMode.FAST_SENSEVOICE.name) ?: AsrModelMode.FAST_SENSEVOICE.name
+            )
+            if (saved == AsrModelMode.HIGH_PRECISION_WHISPER && !whisperPackManager.isInstalled()) {
+                AsrModelMode.FAST_SENSEVOICE
+            } else {
+                saved
+            }
+        }.getOrDefault(AsrModelMode.FAST_SENSEVOICE)
+    )
+    val asrMode: StateFlow<AsrModelMode> = _asrMode.asStateFlow()
+
+    private val _whisperPackState = MutableStateFlow<WhisperPackUiState>(
+        if (whisperPackManager.isInstalled()) {
+            WhisperPackUiState.Installed(whisperPackManager.installedBytes())
+        } else {
+            WhisperPackUiState.NotInstalled
+        }
+    )
+    val whisperPackState: StateFlow<WhisperPackUiState> = _whisperPackState.asStateFlow()
+    private var whisperDownloadJob: Job? = null
+
     private val _audioStorageBytes = MutableStateFlow(0L)
     val audioStorageBytes: StateFlow<Long> = _audioStorageBytes.asStateFlow()
 
@@ -153,8 +187,74 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     private var downloadJob: Job? = null
 
     init {
+        asrEngine.setMode(_asrMode.value)
         refreshAudioStorageBytes()
         checkForUpdate(manual = false)
+    }
+
+    fun selectAsrMode(mode: AsrModelMode) {
+        if (mode == AsrModelMode.HIGH_PRECISION_WHISPER && !whisperPackManager.isInstalled()) {
+            _toastMessage.value = "먼저 고정밀 팩을 내려받아 주세요."
+            return
+        }
+        _asrMode.value = mode
+        asrEngine.setMode(mode)
+        prefs.edit().putString("asr_mode", mode.name).apply()
+        _toastMessage.value = if (mode == AsrModelMode.HIGH_PRECISION_WHISPER) {
+            "고정밀 Whisper large-v3-turbo 모드를 켰어요."
+        } else {
+            "기본 SenseVoice 고속 모드로 전환했어요."
+        }
+    }
+
+    fun startWhisperPackDownload() {
+        if (_whisperPackState.value is WhisperPackUiState.Downloading) return
+        _whisperPackState.value = WhisperPackUiState.Downloading(
+            DownloadProgressSnapshot(totalBytes = WhisperPackManager.TOTAL_EXPECTED_BYTES)
+        )
+        val job = viewModelScope.launch {
+            try {
+                val res = whisperPackManager.downloadPack { snapshot ->
+                    _whisperPackState.value = WhisperPackUiState.Downloading(snapshot)
+                }
+                res.onSuccess {
+                    val size = whisperPackManager.installedBytes()
+                    _whisperPackState.value = WhisperPackUiState.Installed(size)
+                    selectAsrMode(AsrModelMode.HIGH_PRECISION_WHISPER)
+                }.onFailure { err ->
+                    _whisperPackState.value = WhisperPackUiState.Error(
+                        err.message ?: "고정밀 팩 다운로드에 실패했어요."
+                    )
+                }
+            } catch (ce: CancellationException) {
+                _whisperPackState.value = if (whisperPackManager.isInstalled()) {
+                    WhisperPackUiState.Installed(whisperPackManager.installedBytes())
+                } else {
+                    WhisperPackUiState.NotInstalled
+                }
+                throw ce
+            } finally {
+                whisperDownloadJob = null
+            }
+        }
+        whisperDownloadJob = job
+    }
+
+    fun cancelWhisperPackDownload() {
+        whisperDownloadJob?.cancel()
+    }
+
+    fun deleteWhisperPack() {
+        whisperDownloadJob?.cancel()
+        whisperPackManager.deletePack()
+        _whisperPackState.value = WhisperPackUiState.NotInstalled
+        if (_asrMode.value == AsrModelMode.HIGH_PRECISION_WHISPER) {
+            _asrMode.value = AsrModelMode.FAST_SENSEVOICE
+            asrEngine.setMode(AsrModelMode.FAST_SENSEVOICE)
+            asrEngine.release()
+            prefs.edit().putString("asr_mode", AsrModelMode.FAST_SENSEVOICE.name).apply()
+        }
+        _toastMessage.value = "고정밀 Whisper 팩을 삭제했어요."
     }
 
     fun setThemePreference(pref: ThemePreference) {

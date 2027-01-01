@@ -99,6 +99,11 @@ enum class ThemePreference(val label: String) {
     DARK("다크")
 }
 
+enum class AsrModelMode(val label: String) {
+    FAST_SENSEVOICE("기본 (SenseVoice)"),
+    HIGH_PRECISION_WHISPER("고정밀 (Whisper)")
+}
+
 object StorageStatsHelper {
     private const val ONE_KB = 1024.0
     private const val ONE_MB = 1024.0 * 1024.0

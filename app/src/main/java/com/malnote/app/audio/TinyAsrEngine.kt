@@ -8,8 +8,10 @@ import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
+import com.k2fsa.sherpa.onnx.OfflineWhisperModelConfig
 import com.malnote.app.bridge.BloodNativeBridge
 import com.malnote.app.domain.AsrEngine
+import com.malnote.app.domain.AsrModelMode
 import com.malnote.app.domain.TranscriptSegment
 import com.malnote.app.domain.TranscriptSegmentBuilder
 import kotlinx.coroutines.Dispatchers
@@ -23,46 +25,95 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
- * Bundled 100% offline Korean SenseVoiceSmall INT8 ASR engine backed by sherpa-onnx 2.0.4.
+ * Dual-engine 100% offline Korean ASR backed by sherpa-onnx 2.0.4:
+ * - FAST_SENSEVOICE: bundled SenseVoiceSmall INT8 (assets/sensevoice-ko)
+ * - HIGH_PRECISION_WHISPER: optional downloaded Whisper large-v3-turbo INT8 (filesDir/models/whisper-turbo)
  * Splits long recordings at quiet pause boundaries computed by Blood's audio chunker.
  */
 class TinyAsrEngine(context: Context) : AsrEngine {
 
     private val appContext = context.applicationContext
+    private val whisperPack = WhisperPackManager(appContext)
     private val initMutex = Mutex()
+
+    @Volatile
+    private var activeMode: AsrModelMode = AsrModelMode.FAST_SENSEVOICE
+    private var loadedMode: AsrModelMode? = null
 
     private val _isReady = MutableStateFlow(false)
     override val isReady: StateFlow<Boolean> = _isReady.asStateFlow()
 
     private var recognizer: OfflineRecognizer? = null
 
+    fun setMode(mode: AsrModelMode) {
+        activeMode = mode
+    }
+
     private suspend fun ensureRecognizer(): OfflineRecognizer = withContext(Dispatchers.IO) {
         initMutex.withLock {
-            recognizer?.let { return@withLock it }
+            val targetMode = if (activeMode == AsrModelMode.HIGH_PRECISION_WHISPER && whisperPack.isInstalled()) {
+                AsrModelMode.HIGH_PRECISION_WHISPER
+            } else {
+                AsrModelMode.FAST_SENSEVOICE
+            }
+            val current = recognizer
+            if (current != null && loadedMode == targetMode) {
+                return@withLock current
+            }
+            runCatching { current?.release() }
+            recognizer = null
+            loadedMode = null
+            _isReady.value = false
+
             val t0 = SystemClock.elapsedRealtime()
-            val config = OfflineRecognizerConfig(
-                featConfig = FeatureConfig(
-                    sampleRate = AudioDecoder16k.TARGET_SAMPLE_RATE,
-                    featureDim = 80
-                ),
-                modelConfig = OfflineModelConfig(
-                    senseVoice = OfflineSenseVoiceModelConfig(
-                        model = "$ASSET_DIR/model.int8.onnx",
-                        language = "ko",
-                        useInverseTextNormalization = true
+            val rec = if (targetMode == AsrModelMode.HIGH_PRECISION_WHISPER) {
+                val config = OfflineRecognizerConfig(
+                    featConfig = FeatureConfig(
+                        sampleRate = AudioDecoder16k.TARGET_SAMPLE_RATE,
+                        featureDim = 80
                     ),
-                    tokens = "$ASSET_DIR/tokens.txt",
-                    numThreads = 4,
-                    debug = false,
-                    provider = "cpu"
-                ),
-                decodingMethod = "greedy_search"
-            )
-            Log.i(TAG, "Initializing SenseVoiceSmall INT8 (ko) from assets/$ASSET_DIR ...")
-            val rec = OfflineRecognizer(assetManager = appContext.assets, config = config)
+                    modelConfig = OfflineModelConfig(
+                        whisper = OfflineWhisperModelConfig(
+                            encoder = whisperPack.encoderPath(),
+                            decoder = whisperPack.decoderPath(),
+                            language = "ko",
+                            task = "transcribe"
+                        ),
+                        tokens = whisperPack.tokensPath(),
+                        numThreads = 4,
+                        debug = false,
+                        provider = "cpu"
+                    ),
+                    decodingMethod = "greedy_search"
+                )
+                Log.i(TAG, "Initializing Whisper large-v3-turbo INT8 (ko) from ${whisperPack.packDir} ...")
+                OfflineRecognizer(assetManager = null, config = config)
+            } else {
+                val config = OfflineRecognizerConfig(
+                    featConfig = FeatureConfig(
+                        sampleRate = AudioDecoder16k.TARGET_SAMPLE_RATE,
+                        featureDim = 80
+                    ),
+                    modelConfig = OfflineModelConfig(
+                        senseVoice = OfflineSenseVoiceModelConfig(
+                            model = "$ASSET_DIR/model.int8.onnx",
+                            language = "ko",
+                            useInverseTextNormalization = true
+                        ),
+                        tokens = "$ASSET_DIR/tokens.txt",
+                        numThreads = 4,
+                        debug = false,
+                        provider = "cpu"
+                    ),
+                    decodingMethod = "greedy_search"
+                )
+                Log.i(TAG, "Initializing SenseVoiceSmall INT8 (ko) from assets/$ASSET_DIR ...")
+                OfflineRecognizer(assetManager = appContext.assets, config = config)
+            }
             recognizer = rec
+            loadedMode = targetMode
             _isReady.value = true
-            Log.i(TAG, "SenseVoice OfflineRecognizer ready in ${SystemClock.elapsedRealtime() - t0}ms")
+            Log.i(TAG, "${targetMode.name} OfflineRecognizer ready in ${SystemClock.elapsedRealtime() - t0}ms")
             rec
         }
     }
@@ -112,7 +163,7 @@ class TinyAsrEngine(context: Context) : AsrEngine {
                         val cleanedTokens = result.tokens.map { tok ->
                             if (tok.startsWith("<|") && tok.endsWith("|>")) "" else tok
                         }
-                        Log.i(TAG, "Chunk offset=${offsetMs}ms len=${chunkDurMs}ms text='$cleanedFallback' tokens=${cleanedTokens.size}")
+                        Log.i(TAG, "[${loadedMode?.name}] Chunk offset=${offsetMs}ms len=${chunkDurMs}ms text='$cleanedFallback' tokens=${cleanedTokens.size}")
                         val keepIndices = cleanedTokens.indices.filter { cleanedTokens[it].isNotEmpty() }
                         val filteredTokens = keepIndices.map { cleanedTokens[it] }
                         val filteredTs = if (result.timestamps.size >= result.tokens.size) {
@@ -133,7 +184,7 @@ class TinyAsrEngine(context: Context) : AsrEngine {
                     }
                 }
             }
-            Log.i(TAG, "SenseVoice transcription done: ${allSegments.size} segments")
+            Log.i(TAG, "[${loadedMode?.name}] Transcription done: ${allSegments.size} segments")
             allSegments
         }
 
@@ -143,6 +194,7 @@ class TinyAsrEngine(context: Context) : AsrEngine {
     override fun release() {
         runCatching { recognizer?.release() }
         recognizer = null
+        loadedMode = null
         _isReady.value = false
     }
 

@@ -76,6 +76,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.malnote.app.BuildConfig
 import com.malnote.app.data.ReleaseInfo
+import com.malnote.app.domain.AsrModelMode
 import com.malnote.app.domain.AudioSessionPhase
 import com.malnote.app.domain.DownloadProgressTracker
 import com.malnote.app.domain.MalNoteTab
@@ -121,6 +122,8 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
     val transcribingNoteIds by vm.transcribingNoteIds.collectAsStateWithLifecycle()
     val themePreference by vm.themePreference.collectAsStateWithLifecycle()
     val audioStorageBytes by vm.audioStorageBytes.collectAsStateWithLifecycle()
+    val asrMode by vm.asrMode.collectAsStateWithLifecycle()
+    val whisperPackState by vm.whisperPackState.collectAsStateWithLifecycle()
 
     var isRecordSheetOpen by remember { mutableStateOf(false) }
     var isSettingsSheetOpen by remember { mutableStateOf(false) }
@@ -593,6 +596,12 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
                 audioStorageBytes = audioStorageBytes,
                 themePreference = themePreference,
                 onSelectTheme = vm::setThemePreference,
+                asrMode = asrMode,
+                whisperPackState = whisperPackState,
+                onSelectAsrMode = vm::selectAsrMode,
+                onStartWhisperDownload = vm::startWhisperPackDownload,
+                onCancelWhisperDownload = vm::cancelWhisperPackDownload,
+                onDeleteWhisperPack = vm::deleteWhisperPack,
                 onCleanupOldAudio = { vm.cleanupAudioOlderThanDays(30) },
                 updateState = updateState,
                 onCheckUpdate = { vm.checkForUpdate(manual = true) },
@@ -612,6 +621,12 @@ private fun MalNoteSettingsSheet(
     audioStorageBytes: Long,
     themePreference: ThemePreference,
     onSelectTheme: (ThemePreference) -> Unit,
+    asrMode: AsrModelMode,
+    whisperPackState: WhisperPackUiState,
+    onSelectAsrMode: (AsrModelMode) -> Unit,
+    onStartWhisperDownload: () -> Unit,
+    onCancelWhisperDownload: () -> Unit,
+    onDeleteWhisperPack: () -> Unit,
     onCleanupOldAudio: () -> Unit,
     updateState: UpdateUiState,
     onCheckUpdate: () -> Unit,
@@ -629,6 +644,8 @@ private fun MalNoteSettingsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .heightIn(max = 680.dp)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp, vertical = 16.dp)
                 .padding(bottom = bottomInset + 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -741,6 +758,109 @@ private fun MalNoteSettingsSheet(
                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
                                 )
                             }
+                        }
+                    }
+                }
+            }
+
+            // Dual ASR engine selector (bundled SenseVoice vs optional Whisper large-v3-turbo pack)
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = colors.canvas,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "음성인식 엔진",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.inkSecondary
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.surfaceSecondary)
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        AsrModelMode.entries.forEach { mode ->
+                            val selected = asrMode == mode
+                            ApplePressSurface(
+                                onClick = { onSelectAsrMode(mode) },
+                                pressedScale = 0.96f,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(34.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) colors.surface else Color.Transparent)
+                            ) {
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (selected) colors.inkPrimary else colors.inkSecondary,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                    when (whisperPackState) {
+                        WhisperPackUiState.NotInstalled -> {
+                            Text(
+                                text = "Whisper large-v3-turbo (약 988 MB · Wi-Fi 권장)",
+                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                color = colors.inkSecondary
+                            )
+                            SheetActionButton("고정밀 팩 다운로드", colors.accentInteractive, Color.White, onStartWhisperDownload)
+                        }
+                        is WhisperPackUiState.Downloading -> {
+                            LinearProgressIndicator(
+                                progress = { whisperPackState.snapshot.fraction },
+                                color = colors.accentInteractive,
+                                trackColor = colors.surfaceSecondary,
+                                strokeCap = StrokeCap.Round,
+                                modifier = Modifier.fillMaxWidth().height(6.dp)
+                            )
+                            Text(
+                                text = DownloadProgressTracker.formatProgressLabel(whisperPackState.snapshot),
+                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                color = colors.inkSecondary
+                            )
+                            SheetActionButton("다운로드 취소", colors.surfaceSecondary, colors.inkPrimary, onCancelWhisperDownload)
+                        }
+                        is WhisperPackUiState.Installed -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Whisper large-v3-turbo 설치됨 (${StorageStatsHelper.formatStorageMb(whisperPackState.sizeBytes)})",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                    color = colors.inkSecondary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                ApplePressSurface(onClick = onDeleteWhisperPack) {
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = colors.surfaceSecondary
+                                    ) {
+                                        Text(
+                                            text = "삭제",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = colors.accentRecord,
+                                            fontWeight = FontWeight.Medium,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        is WhisperPackUiState.Error -> {
+                            Text(whisperPackState.message, style = MaterialTheme.typography.labelMedium, color = colors.accentRecord)
+                            SheetActionButton("다시 시도", colors.accentInteractive, Color.White, onStartWhisperDownload)
                         }
                     }
                 }
