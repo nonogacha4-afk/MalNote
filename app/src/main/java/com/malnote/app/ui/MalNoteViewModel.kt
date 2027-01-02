@@ -10,9 +10,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.malnote.app.BuildConfig
 import com.malnote.app.audio.AndroidAudioSessionController
+import com.malnote.app.audio.AsrModelPackManager
 import com.malnote.app.audio.AudioImportHelper
 import com.malnote.app.audio.TinyAsrEngine
-import com.malnote.app.audio.WhisperPackManager
 import com.malnote.app.data.AndroidPlaceResolver
 import com.malnote.app.data.AppUpdater
 import com.malnote.app.data.ReleaseInfo
@@ -54,11 +54,11 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-sealed interface WhisperPackUiState {
-    data object NotInstalled : WhisperPackUiState
-    data class Downloading(val snapshot: DownloadProgressSnapshot) : WhisperPackUiState
-    data class Installed(val sizeBytes: Long) : WhisperPackUiState
-    data class Error(val message: String) : WhisperPackUiState
+sealed interface ModelPackUiState {
+    data object NotInstalled : ModelPackUiState
+    data class Downloading(val snapshot: DownloadProgressSnapshot) : ModelPackUiState
+    data class Installed(val sizeBytes: Long) : ModelPackUiState
+    data class Error(val message: String) : ModelPackUiState
 }
 
 sealed interface UpdateUiState {
@@ -86,7 +86,7 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     val audioController = AndroidAudioSessionController(appContext)
     private val placeResolver = AndroidPlaceResolver(appContext) { repository.getPlaceAliasesSnapshot() }
     private val asrEngine = TinyAsrEngine(appContext)
-    private val whisperPackManager = WhisperPackManager(appContext)
+    private val packManager = AsrModelPackManager(appContext)
 
     private val _transcribingNoteIds = MutableStateFlow<Set<Long>>(emptySet())
     val transcribingNoteIds: StateFlow<Set<Long>> = _transcribingNoteIds.asStateFlow()
@@ -158,10 +158,14 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
 
     private val _asrMode = MutableStateFlow(
         runCatching {
-            val saved = AsrModelMode.valueOf(
-                prefs.getString("asr_mode", AsrModelMode.FAST_SENSEVOICE.name) ?: AsrModelMode.FAST_SENSEVOICE.name
-            )
-            if (saved == AsrModelMode.HIGH_PRECISION_WHISPER && !whisperPackManager.isInstalled()) {
+            val raw = prefs.getString("asr_mode", AsrModelMode.FAST_SENSEVOICE.name)
+                ?: AsrModelMode.FAST_SENSEVOICE.name
+            val saved = if (raw == "HIGH_PRECISION_WHISPER") {
+                AsrModelMode.FAST_SENSEVOICE
+            } else {
+                AsrModelMode.valueOf(raw)
+            }
+            if (saved != AsrModelMode.FAST_SENSEVOICE && !packManager.isInstalled(saved)) {
                 AsrModelMode.FAST_SENSEVOICE
             } else {
                 saved
@@ -170,15 +174,26 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     )
     val asrMode: StateFlow<AsrModelMode> = _asrMode.asStateFlow()
 
-    private val _whisperPackState = MutableStateFlow<WhisperPackUiState>(
-        if (whisperPackManager.isInstalled()) {
-            WhisperPackUiState.Installed(whisperPackManager.installedBytes())
+    private fun initialPackState(mode: AsrModelMode): ModelPackUiState =
+        if (packManager.isInstalled(mode)) {
+            ModelPackUiState.Installed(packManager.installedBytes(mode))
         } else {
-            WhisperPackUiState.NotInstalled
+            ModelPackUiState.NotInstalled
         }
-    )
-    val whisperPackState: StateFlow<WhisperPackUiState> = _whisperPackState.asStateFlow()
-    private var whisperDownloadJob: Job? = null
+
+    private val _coherePackState = MutableStateFlow(initialPackState(AsrModelMode.COHERE_NANO))
+    val coherePackState: StateFlow<ModelPackUiState> = _coherePackState.asStateFlow()
+
+    private val _qwen3PackState = MutableStateFlow(initialPackState(AsrModelMode.QWEN3_ASR))
+    val qwen3PackState: StateFlow<ModelPackUiState> = _qwen3PackState.asStateFlow()
+
+    private val packDownloadJobs = mutableMapOf<AsrModelMode, Job>()
+
+    private fun packStateFlow(mode: AsrModelMode): MutableStateFlow<ModelPackUiState>? = when (mode) {
+        AsrModelMode.COHERE_NANO -> _coherePackState
+        AsrModelMode.QWEN3_ASR -> _qwen3PackState
+        AsrModelMode.FAST_SENSEVOICE -> null
+    }
 
     private val _diarizationEnabled = MutableStateFlow(prefs.getBoolean("diarization_enabled", true))
     val diarizationEnabled: StateFlow<Boolean> = _diarizationEnabled.asStateFlow()
@@ -220,68 +235,69 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun selectAsrMode(mode: AsrModelMode) {
-        if (mode == AsrModelMode.HIGH_PRECISION_WHISPER && !whisperPackManager.isInstalled()) {
-            _toastMessage.value = "먼저 BatiSay 고정밀 팩을 내려받아 주세요."
+        if (mode != AsrModelMode.FAST_SENSEVOICE && !packManager.isInstalled(mode)) {
+            val display = packManager.specFor(mode)?.displayName ?: mode.label
+            _toastMessage.value = "먼저 $display 팩을 내려받아 주세요."
             return
         }
         _asrMode.value = mode
         asrEngine.setMode(mode)
         prefs.edit().putString("asr_mode", mode.name).apply()
-        _toastMessage.value = if (mode == AsrModelMode.HIGH_PRECISION_WHISPER) {
-            "고정밀 BatiSay-ko-turbo 모드를 켰어요."
-        } else {
-            "기본 SenseVoice 고속 모드로 전환했어요."
+        _toastMessage.value = when (mode) {
+            AsrModelMode.FAST_SENSEVOICE -> "기본 SenseVoice 고속 모드로 전환했어요."
+            AsrModelMode.COHERE_NANO -> "Cohere 2.0 Nano 고정밀 모드를 켰어요."
+            AsrModelMode.QWEN3_ASR -> "Qwen3-ASR 0.6B 문맥 고정밀 모드를 켰어요."
         }
     }
 
-    fun startWhisperPackDownload() {
-        if (_whisperPackState.value is WhisperPackUiState.Downloading) return
-        _whisperPackState.value = WhisperPackUiState.Downloading(
-            DownloadProgressSnapshot(totalBytes = WhisperPackManager.TOTAL_EXPECTED_BYTES)
+    fun startPackDownload(mode: AsrModelMode) {
+        val stateFlow = packStateFlow(mode) ?: return
+        val spec = packManager.specFor(mode) ?: return
+        if (stateFlow.value is ModelPackUiState.Downloading) return
+        stateFlow.value = ModelPackUiState.Downloading(
+            DownloadProgressSnapshot(totalBytes = spec.totalBytes)
         )
         val job = viewModelScope.launch {
             try {
-                val res = whisperPackManager.downloadPack { snapshot ->
-                    _whisperPackState.value = WhisperPackUiState.Downloading(snapshot)
+                val res = packManager.downloadPack(mode) { snapshot ->
+                    stateFlow.value = ModelPackUiState.Downloading(snapshot)
                 }
                 res.onSuccess {
-                    val size = whisperPackManager.installedBytes()
-                    _whisperPackState.value = WhisperPackUiState.Installed(size)
-                    selectAsrMode(AsrModelMode.HIGH_PRECISION_WHISPER)
+                    val size = packManager.installedBytes(mode)
+                    stateFlow.value = ModelPackUiState.Installed(size)
+                    selectAsrMode(mode)
                 }.onFailure { err ->
-                    _whisperPackState.value = WhisperPackUiState.Error(
-                        err.message ?: "고정밀 팩 다운로드에 실패했어요."
+                    stateFlow.value = ModelPackUiState.Error(
+                        err.message ?: "${spec.displayName} 다운로드에 실패했어요."
                     )
                 }
             } catch (ce: CancellationException) {
-                _whisperPackState.value = if (whisperPackManager.isInstalled()) {
-                    WhisperPackUiState.Installed(whisperPackManager.installedBytes())
-                } else {
-                    WhisperPackUiState.NotInstalled
-                }
+                stateFlow.value = initialPackState(mode)
                 throw ce
             } finally {
-                whisperDownloadJob = null
+                packDownloadJobs.remove(mode)
             }
         }
-        whisperDownloadJob = job
+        packDownloadJobs[mode] = job
     }
 
-    fun cancelWhisperPackDownload() {
-        whisperDownloadJob?.cancel()
+    fun cancelPackDownload(mode: AsrModelMode) {
+        packDownloadJobs[mode]?.cancel()
     }
 
-    fun deleteWhisperPack() {
-        whisperDownloadJob?.cancel()
-        whisperPackManager.deletePack()
-        _whisperPackState.value = WhisperPackUiState.NotInstalled
-        if (_asrMode.value == AsrModelMode.HIGH_PRECISION_WHISPER) {
+    fun deletePack(mode: AsrModelMode) {
+        val stateFlow = packStateFlow(mode) ?: return
+        val spec = packManager.specFor(mode) ?: return
+        packDownloadJobs.remove(mode)?.cancel()
+        packManager.deletePack(mode)
+        stateFlow.value = ModelPackUiState.NotInstalled
+        if (_asrMode.value == mode) {
             _asrMode.value = AsrModelMode.FAST_SENSEVOICE
             asrEngine.setMode(AsrModelMode.FAST_SENSEVOICE)
             asrEngine.release()
             prefs.edit().putString("asr_mode", AsrModelMode.FAST_SENSEVOICE.name).apply()
         }
-        _toastMessage.value = "고정밀 BatiSay 팩을 삭제했어요."
+        _toastMessage.value = "${spec.displayName} 팩을 삭제했어요."
     }
 
     fun setThemePreference(pref: ThemePreference) {

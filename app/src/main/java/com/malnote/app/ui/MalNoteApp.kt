@@ -124,7 +124,8 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
     val themePreference by vm.themePreference.collectAsStateWithLifecycle()
     val audioStorageBytes by vm.audioStorageBytes.collectAsStateWithLifecycle()
     val asrMode by vm.asrMode.collectAsStateWithLifecycle()
-    val whisperPackState by vm.whisperPackState.collectAsStateWithLifecycle()
+    val coherePackState by vm.coherePackState.collectAsStateWithLifecycle()
+    val qwen3PackState by vm.qwen3PackState.collectAsStateWithLifecycle()
     val diarizationEnabled by vm.diarizationEnabled.collectAsStateWithLifecycle()
     val speakerCountHint by vm.speakerCountHint.collectAsStateWithLifecycle()
 
@@ -600,11 +601,12 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
                 themePreference = themePreference,
                 onSelectTheme = vm::setThemePreference,
                 asrMode = asrMode,
-                whisperPackState = whisperPackState,
+                coherePackState = coherePackState,
+                qwen3PackState = qwen3PackState,
                 onSelectAsrMode = vm::selectAsrMode,
-                onStartWhisperDownload = vm::startWhisperPackDownload,
-                onCancelWhisperDownload = vm::cancelWhisperPackDownload,
-                onDeleteWhisperPack = vm::deleteWhisperPack,
+                onStartPackDownload = vm::startPackDownload,
+                onCancelPackDownload = vm::cancelPackDownload,
+                onDeletePack = vm::deletePack,
                 diarizationEnabled = diarizationEnabled,
                 onToggleDiarization = vm::setDiarizationEnabled,
                 speakerCountHint = speakerCountHint,
@@ -629,11 +631,12 @@ private fun MalNoteSettingsSheet(
     themePreference: ThemePreference,
     onSelectTheme: (ThemePreference) -> Unit,
     asrMode: AsrModelMode,
-    whisperPackState: WhisperPackUiState,
+    coherePackState: ModelPackUiState,
+    qwen3PackState: ModelPackUiState,
     onSelectAsrMode: (AsrModelMode) -> Unit,
-    onStartWhisperDownload: () -> Unit,
-    onCancelWhisperDownload: () -> Unit,
-    onDeleteWhisperPack: () -> Unit,
+    onStartPackDownload: (AsrModelMode) -> Unit,
+    onCancelPackDownload: (AsrModelMode) -> Unit,
+    onDeletePack: (AsrModelMode) -> Unit,
     diarizationEnabled: Boolean,
     onToggleDiarization: (Boolean) -> Unit,
     speakerCountHint: SpeakerCountHint,
@@ -774,7 +777,7 @@ private fun MalNoteSettingsSheet(
                 }
             }
 
-            // Dual ASR engine selector (bundled SenseVoice vs optional Whisper large-v3-turbo pack)
+            // Triple ASR engine selector (bundled SenseVoice + optional Cohere 2.0 Nano & Qwen3-ASR 0.6B packs)
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = colors.canvas,
@@ -817,63 +820,23 @@ private fun MalNoteSettingsSheet(
                             }
                         }
                     }
-                    when (whisperPackState) {
-                        WhisperPackUiState.NotInstalled -> {
-                            Text(
-                                text = "BatiSay-ko-turbo Q5_0 (약 547 MB · 한국어 특화)",
-                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                                color = colors.inkSecondary
-                            )
-                            SheetActionButton("BatiSay 고정밀 팩 다운로드", colors.accentInteractive, Color.White, onStartWhisperDownload)
-                        }
-                        is WhisperPackUiState.Downloading -> {
-                            LinearProgressIndicator(
-                                progress = { whisperPackState.snapshot.fraction },
-                                color = colors.accentInteractive,
-                                trackColor = colors.surfaceSecondary,
-                                strokeCap = StrokeCap.Round,
-                                modifier = Modifier.fillMaxWidth().height(6.dp)
-                            )
-                            Text(
-                                text = DownloadProgressTracker.formatProgressLabel(whisperPackState.snapshot),
-                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                                color = colors.inkSecondary
-                            )
-                            SheetActionButton("다운로드 취소", colors.surfaceSecondary, colors.inkPrimary, onCancelWhisperDownload)
-                        }
-                        is WhisperPackUiState.Installed -> {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "BatiSay-ko-turbo 설치됨 (${StorageStatsHelper.formatStorageMb(whisperPackState.sizeBytes)})",
-                                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                                    color = colors.inkSecondary,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                ApplePressSurface(onClick = onDeleteWhisperPack) {
-                                    Surface(
-                                        shape = RoundedCornerShape(999.dp),
-                                        color = colors.surfaceSecondary
-                                    ) {
-                                        Text(
-                                            text = "삭제",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = colors.accentRecord,
-                                            fontWeight = FontWeight.Medium,
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        is WhisperPackUiState.Error -> {
-                            Text(whisperPackState.message, style = MaterialTheme.typography.labelMedium, color = colors.accentRecord)
-                            SheetActionButton("다시 시도", colors.accentInteractive, Color.White, onStartWhisperDownload)
-                        }
-                    }
+
+                    ModelPackCompactRow(
+                        title = "Cohere 2.0 Nano",
+                        hint = "약 530 MB · 숫자/구두점 최강",
+                        state = coherePackState,
+                        onDownload = { onStartPackDownload(AsrModelMode.COHERE_NANO) },
+                        onCancel = { onCancelPackDownload(AsrModelMode.COHERE_NANO) },
+                        onDelete = { onDeletePack(AsrModelMode.COHERE_NANO) }
+                    )
+                    ModelPackCompactRow(
+                        title = "Qwen3-ASR 0.6B",
+                        hint = "약 941 MB · LLM 문맥/숫자",
+                        state = qwen3PackState,
+                        onDownload = { onStartPackDownload(AsrModelMode.QWEN3_ASR) },
+                        onCancel = { onCancelPackDownload(AsrModelMode.QWEN3_ASR) },
+                        onDelete = { onDeletePack(AsrModelMode.QWEN3_ASR) }
+                    )
 
                     Row(
                         modifier = Modifier
@@ -1089,6 +1052,136 @@ private fun MalNoteSettingsSheet(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModelPackCompactRow(
+    title: String,
+    hint: String,
+    state: ModelPackUiState,
+    onDownload: () -> Unit,
+    onCancel: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val colors = LocalMalNoteColors.current
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = colors.surface,
+        border = BorderStroke(1.dp, colors.hairline.copy(alpha = 0.55f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.inkPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = when (state) {
+                            ModelPackUiState.NotInstalled -> hint
+                            is ModelPackUiState.Installed -> "설치됨 (${StorageStatsHelper.formatStorageMb(state.sizeBytes)})"
+                            is ModelPackUiState.Downloading -> DownloadProgressTracker.formatProgressLabel(state.snapshot)
+                            is ModelPackUiState.Error -> state.message
+                        },
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                        color = if (state is ModelPackUiState.Error) colors.accentRecord else colors.inkSecondary
+                    )
+                }
+
+                when (state) {
+                    ModelPackUiState.NotInstalled -> {
+                        ApplePressSurface(onClick = onDownload, pressedScale = 0.95f) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = colors.accentInteractive
+                            ) {
+                                Text(
+                                    text = "받기",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                    is ModelPackUiState.Downloading -> {
+                        ApplePressSurface(onClick = onCancel, pressedScale = 0.95f) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = colors.surfaceSecondary
+                            ) {
+                                Text(
+                                    text = "취소",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.inkPrimary,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                    is ModelPackUiState.Installed -> {
+                        ApplePressSurface(onClick = onDelete, pressedScale = 0.95f) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = colors.surfaceSecondary
+                            ) {
+                                Text(
+                                    text = "삭제",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.accentRecord,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                    is ModelPackUiState.Error -> {
+                        ApplePressSurface(onClick = onDownload, pressedScale = 0.95f) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = colors.accentInteractive
+                            ) {
+                                Text(
+                                    text = "재시도",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (state is ModelPackUiState.Downloading) {
+                LinearProgressIndicator(
+                    progress = { state.snapshot.fraction },
+                    color = colors.accentInteractive,
+                    trackColor = colors.surfaceSecondary,
+                    strokeCap = StrokeCap.Round,
+                    modifier = Modifier.fillMaxWidth().height(5.dp)
+                )
             }
         }
     }
