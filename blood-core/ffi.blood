@@ -628,6 +628,43 @@ fn dispatch_json_inner(req: [u8]) -> Option<std.bytes.Bytes> needs { std.sys.Fs 
         out.push_str("]}")
         return .Some(out)
     }
+    if op == "summary_split" {
+        let transcript = root.str_or("transcript", "")?
+        let max_chars = root.i64_or("maxChars", 2200i64)?
+        let chunks = malnote_core.summary.split_transcript_for_summary(transcript, max_chars)
+        out.push_str("{\"chunks\":[")
+        for i in 0u64..chunks.len() {
+            if i > 0u64 { out.push_str(",") }
+            push_json_str(mut out, chunks[i])
+        }
+        out.push_str("]}")
+        return .Some(out)
+    }
+    if op == "summary_build_prompt" {
+        let mode = root.i64_or("mode", 0i64)?
+        let text = root.str_or("text", "")?
+        let idx = root.i64_or("index", 1i64)?
+        let total = root.i64_or("total", 1i64)?
+        out.push_str("{\"prompt\":")
+        push_json_str(mut out, malnote_core.summary.build_summary_prompt(mode, text, idx, total))
+        out.push_str("}")
+        return .Some(out)
+    }
+    if op == "summary_extract_title" {
+        let summary = root.str_or("summary", "")?
+        out.push_str("{\"title\":")
+        push_json_str(mut out, malnote_core.summary.extract_suggested_title(summary))
+        out.push_str("}")
+        return .Some(out)
+    }
+    if op == "summary_verify_grounding" {
+        let transcript = root.str_or("transcript", "")?
+        let summary = root.str_or("summary", "")?
+        out.push_str("{\"text\":")
+        push_json_str(mut out, malnote_core.summary.verify_summary_grounding(transcript, summary))
+        out.push_str("}")
+        return .Some(out)
+    }
 
     .None
 }

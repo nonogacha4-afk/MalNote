@@ -589,4 +589,52 @@ object BloodNativeBridge {
             }
         }
     }
+
+    fun summarySplit(transcript: String, maxChars: Int): List<String>? {
+        if (!isNativeActive) return null
+        val resp = dispatch(
+            JSONObject()
+                .put("op", "summary_split")
+                .put("transcript", transcript)
+                .put("maxChars", maxChars)
+        ) ?: return null
+        val arr = resp.optJSONArray("chunks") ?: return null
+        return buildList(arr.length()) {
+            for (i in 0 until arr.length()) add(arr.optString(i))
+        }
+    }
+
+    fun summaryBuildPrompt(mode: Int, text: String, index: Int = 1, total: Int = 1): String? {
+        if (!isNativeActive) return null
+        val resp = dispatch(
+            JSONObject()
+                .put("op", "summary_build_prompt")
+                .put("mode", mode)
+                .put("text", text)
+                .put("index", index)
+                .put("total", total)
+        ) ?: return null
+        return resp.optString("prompt").takeIf { it.isNotEmpty() }
+    }
+
+    fun summaryExtractTitle(summary: String): String? {
+        if (!isNativeActive) return null
+        val resp = dispatch(
+            JSONObject()
+                .put("op", "summary_extract_title")
+                .put("summary", summary)
+        ) ?: return null
+        return resp.optString("title")
+    }
+
+    fun summaryVerifyGrounding(transcript: String, summary: String): String? {
+        if (!isNativeActive) return null
+        val resp = dispatch(
+            JSONObject()
+                .put("op", "summary_verify_grounding")
+                .put("transcript", transcript)
+                .put("summary", summary)
+        ) ?: return null
+        return resp.optString("text")
+    }
 }

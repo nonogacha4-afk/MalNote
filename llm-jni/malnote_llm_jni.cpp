@@ -19,7 +19,7 @@ namespace {
 
 constexpr int kBatchSize = 256;
 constexpr int kRepeatWindow = 64;
-constexpr float kRepeatPenalty = 1.12f;
+constexpr float kRepeatPenalty = 1.08f;
 
 struct LlmHandle {
     std::mutex mu;

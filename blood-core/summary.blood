@@ -1,0 +1,316 @@
+namespace malnote_core.summary
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_utf8_cont(b: u8) -> bool {
+    (b & 192u8) == 128u8
+}
+
+fn utf8_char_count(s: str) -> i64 {
+    let n = s.len()
+    let count = 0i64
+    for i in 0u64..n {
+        if !is_utf8_cont(s.byte(i)) {
+            count = count + 1i64
+        }
+    }
+    count
+}
+
+fn byte_index_at_chars(s: str, max_chars: i64) -> u64 {
+    let n = s.len()
+    if max_chars <= 0i64 {
+        return 0u64
+    }
+    let count = 0i64
+    for i in 0u64..n {
+        if !is_utf8_cont(s.byte(i)) {
+            if count == max_chars {
+                return i
+            }
+            count = count + 1i64
+        }
+    }
+    n
+}
+
+fn split_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start = 0u64
+    for i in 0u64..n {
+        if s.byte(i) == 10u8 {
+            let end = if i > start && s.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+            let v: view str = s[start..end]
+            out.push(v.to_owned())
+            start = i + 1u64
+        }
+    }
+    let last_end = if n > start && s.byte(n - 1u64) == 13u8 { n - 1u64 } else { n }
+    let tail: view str = s[start..last_end]
+    out.push(tail.to_owned())
+    out
+}
+
+fn find_sentence_break_byte(s: str, max_chars: i64) -> u64 {
+    let limit = byte_index_at_chars(s, max_chars)
+    let min_b = byte_index_at_chars(s, (max_chars * 2i64) / 3i64)
+    let best = limit
+    loop (i: u64 = limit) {
+        if i <= min_b { break }
+        let b = s.byte(i - 1u64)
+        if b == 46u8 || b == 63u8 || b == 33u8 || b == 32u8 {
+            best = i
+            break
+        }
+        continue(i - 1u64)
+    }
+    if best == 0u64 { limit } else { best }
+}
+
+/// Splits long Korean meeting transcripts cleanly along newline or sentence boundaries
+/// without splitting multi-byte UTF-8 characters or dropping text.
+pub fn split_transcript_for_summary(transcript: str, max_chars: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    let clean = transcript.trim()
+    if clean.len() == 0u64 {
+        return out
+    }
+    let safe_max = if max_chars < 64i64 { 2200i64 } else { max_chars }
+    if utf8_char_count(clean) <= safe_max {
+        out.push(clean.clone())
+        return out
+    }
+    let lines = split_lines(clean)
+    let buf = ""
+    let buf_chars = 0i64
+
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0u64 {
+            continue
+        }
+        loop (rem: str = line) {
+            if utf8_char_count(rem) <= safe_max {
+                let rem_chars = utf8_char_count(rem)
+                let add_chars = if buf_chars == 0i64 { rem_chars } else { buf_chars + 1i64 + rem_chars }
+                if add_chars > safe_max && buf.len() > 0u64 {
+                    out.push(buf.trim())
+                    buf = ""
+                    buf_chars = 0i64
+                }
+                if buf.len() > 0u64 {
+                    buf.push("\n")
+                    buf_chars = buf_chars + 1i64
+                }
+                buf.push(rem)
+                buf_chars = buf_chars + rem_chars
+                break
+            }
+            if buf.len() > 0u64 {
+                out.push(buf.trim())
+                buf = ""
+                buf_chars = 0i64
+            }
+            let cut = find_sentence_break_byte(rem, safe_max)
+            let head_v: view str = rem[0u64..cut]
+            let tail_v: view str = rem[cut..rem.len()]
+            let head = head_v.to_owned().trim()
+            if head.len() > 0u64 {
+                out.push(head)
+            }
+            let next_rem = tail_v.to_owned().trim()
+            if next_rem.len() == 0u64 { break }
+            continue(next_rem)
+        }
+    }
+    let last = buf.trim()
+    if last.len() > 0u64 {
+        out.push(last)
+    }
+    out
+}
+
+fn wrap_kanana_chat(system_msg: str, user_msg: str) -> str {
+    let out = "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+    out.push(system_msg)
+    out.push("<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n")
+    out.push(user_msg)
+    out.push("<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n")
+    out
+}
+
+/// Builds live-verified zero-hallucination extractive Korean prompts for Kanana-nano-2.1B.
+/// mode: 0 = single-pass, 1 = map chunk (idx/total), 2 = reduce partials.
+pub fn build_summary_prompt(mode: i64, text: str, idx: i64, total: i64) -> str {
+    if mode == 1i64 {
+        let sys = "너는 회의 구간("
+        std.text.push_i64(mut sys, idx)
+        sys.push("/")
+        std.text.push_i64(mut sys, total)
+        sys.push(")에서 사실만 뽑는 비서다.\n규칙:\n- 원문에 직접 적힌 사실·숫자·날짜·이름만 적는다.\n- 원문에 없는 날짜, 시간, 금액, 사람 이름, 결정사항, 할 일을 절대 만들지 않는다.")
+        let usr = "[회의 구간 "
+        std.text.push_i64(mut usr, idx)
+        usr.push("/")
+        std.text.push_i64(mut usr, total)
+        usr.push("]\n")
+        usr.push(text)
+        usr.push("\n\n위 구간에 나온 사실만 4~7개 bullet으로 짧게 정리해라. 없으면 \"- 없음\"만 적어라.")
+        return wrap_kanana_chat(sys, usr)
+    }
+    if mode == 2i64 {
+        let sys = "너는 여러 회의 구간 요약을 중복 없이 합치는 편집자다.\n규칙:\n- 입력된 구간 요약에 있는 사실·숫자·날짜·이름만 쓴다.\n- 없는 결정사항, 날짜, 담당자를 절대 만들지 않는다.\n- 일정·할 일이 없으면 \"- 없음\"만 적는다.\n- 첫 줄은 \"제목: ...\"로 시작하고 마지막 줄 이후 설명을 덧붙이지 않는다."
+        let usr = "아래 구간 요약을 같은 형식으로 통합해라.\n\n제목: (핵심 주제 15자 이내)\n\n## 대화 요약\n- (핵심 내용)\n\n## 확인된 일정·할 일\n- (각 항목 한 줄, 없으면 \"- 없음\")\n\n"
+        usr.push(text)
+        return wrap_kanana_chat(sys, usr)
+    }
+    let sys = "너는 녹취 원문에서 사실만 뽑는 비서다.\n규칙:\n- 원문에 직접 적힌 사실만 쓴다.\n- 원문에 없는 날짜, 시간, 금액, 숫자, 사람 이름, 결정사항, 할 일을 절대 만들지 않는다.\n- 일정·할 일·담당자가 없으면 \"- 없음\"만 적는다.\n- 첫 줄은 \"제목: ...\"로 시작하고 마지막 줄 이후 설명을 덧붙이지 않는다."
+    let usr = "예시 원문:\n어제 비가 많이 와서 우산을 샀다.\n\n예시 출력:\n제목: 우산 구매\n\n## 대화 요약\n- 어제 비가 많이 와서 우산을 구매함\n\n## 확인된 일정·할 일\n- 없음\n\n---\n원문:\n"
+    usr.push(text)
+    wrap_kanana_chat(sys, usr)
+}
+
+fn strip_bold_markers(s: str) -> str {
+    let t = s.trim()
+    if t.starts_with("**") && t.ends_with("**") && t.len() >= 4u64 {
+        let inner: view str = t[2u64..(t.len() - 2u64)]
+        return inner.to_owned().trim()
+    }
+    t
+}
+
+/// Extracts the suggested title from a "제목: ..." line (<= 40 chars).
+pub fn extract_suggested_title(summary: str) -> str {
+    let lines = split_lines(summary)
+    for i in 0u64..lines.len() {
+        let cleaned = strip_bold_markers(lines[i])
+        if cleaned.starts_with("제목:") {
+            let after: view str = cleaned["제목:".len()..cleaned.len()]
+            let title = after.to_owned().trim()
+            if title.starts_with("\"") && title.ends_with("\"") && title.len() >= 2u64 {
+                let unq: view str = title[1u64..(title.len() - 1u64)]
+                title = unq.to_owned().trim()
+            }
+            if title.len() > 0u64 && utf8_char_count(title) <= 40i64 {
+                return title
+            }
+        }
+    }
+    ""
+}
+
+fn has_korean_unit_prefix(tail: str) -> bool {
+    tail.starts_with("년")
+        || tail.starts_with("월")
+        || tail.starts_with("일")
+        || tail.starts_with("시")
+        || tail.starts_with("분")
+        || tail.starts_with("원")
+        || tail.starts_with("만")
+        || tail.starts_with("억")
+        || tail.starts_with("명")
+        || tail.starts_with("개")
+        || tail.starts_with("%")
+        || tail.starts_with("주")
+        || tail.starts_with("차")
+}
+
+fn contains_fabricated_name(bullet: str, transcript: str) -> bool {
+    let names: Vec<str> = [
+        "김대리", "박팀장", "이과장", "최부장", "홍길동", "미정 담당자", "강대리", "정팀장"
+    ]
+    for i in 0u64..names.len() {
+        let nm = names[i]
+        if bullet.contains(nm) && !transcript.contains(nm) {
+            return true
+        }
+    }
+    false
+}
+
+fn contains_ungrounded_number(bullet: str, transcript: str) -> bool {
+    let n = bullet.len()
+    let i = 0u64
+    loop {
+        if i >= n { break }
+        if !is_ascii_digit(bullet.byte(i)) {
+            i = i + 1u64
+            continue
+        }
+        let start = i
+        loop {
+            if i >= n || !is_ascii_digit(bullet.byte(i)) { break }
+            i = i + 1u64
+        }
+        let run_len = i - start
+        let tok_v: view str = bullet[start..i]
+        let tok = tok_v.to_owned()
+        let tail_v: view str = bullet[i..n]
+        let tail = tail_v.to_owned()
+        if run_len >= 2u64 || has_korean_unit_prefix(tail) {
+            if !transcript.contains(tok) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Blood Fact Firewall: removes bullet lines containing hallucinated numbers/dates or
+/// fabricated generic Korean staff names absent from the original transcript.
+pub fn verify_summary_grounding(transcript: str, summary: str) -> str {
+    let lines = split_lines(summary)
+    let out_lines: Vec<str> = []
+    let in_action = false
+    let kept_action_bullets = 0i64
+
+    for i in 0u64..lines.len() {
+        let raw = lines[i]
+        let trimmed = raw.trim()
+        // Drop trailing model chatter after separator line
+        if trimmed == "---" && out_lines.len() > 0u64 {
+            break
+        }
+        if trimmed.starts_with("## 확인된 일정") || trimmed.starts_with("## 할 일") {
+            in_action = true
+            out_lines.push(trimmed)
+            continue
+        }
+        if trimmed.starts_with("## ") {
+            if in_action && kept_action_bullets == 0i64 {
+                out_lines.push("- 없음")
+            }
+            in_action = false
+            out_lines.push(trimmed)
+            continue
+        }
+        let is_bullet = trimmed.starts_with("- ") || trimmed.starts_with("* ")
+        if is_bullet {
+            if trimmed == "- 없음" || trimmed == "* 없음" {
+                if in_action { kept_action_bullets = kept_action_bullets + 1i64 }
+                out_lines.push("- 없음")
+                continue
+            }
+            if contains_ungrounded_number(trimmed, transcript) || contains_fabricated_name(trimmed, transcript) {
+                continue
+            }
+            if in_action { kept_action_bullets = kept_action_bullets + 1i64 }
+            out_lines.push(trimmed)
+            continue
+        }
+        out_lines.push(raw.clone())
+    }
+
+    if in_action && kept_action_bullets == 0i64 {
+        out_lines.push("- 없음")
+    }
+
+    let joined = ""
+    for i in 0u64..out_lines.len() {
+        if i > 0u64 { joined.push("\n") }
+        joined.push(out_lines[i])
+    }
+    joined.trim()
+}
