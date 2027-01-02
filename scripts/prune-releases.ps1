@@ -4,7 +4,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$releases = gh release list --limit 100 --json tagName,createdAt | ConvertFrom-Json
+$allReleases = gh release list --limit 100 --json tagName,createdAt | ConvertFrom-Json
+# Only prune versioned app releases; preserve asset pack tags such as kanana-pack-v1
+$releases = @($allReleases | Where-Object { $_.tagName -match '^v\d+\.\d+\.\d+-debug$' })
 if (-not $releases -or $releases.Count -le $Keep) {
     Write-Output "Retained releases ($($releases.Count)/$Keep): no pruning needed."
     exit 0

@@ -124,8 +124,7 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
     val themePreference by vm.themePreference.collectAsStateWithLifecycle()
     val audioStorageBytes by vm.audioStorageBytes.collectAsStateWithLifecycle()
     val asrMode by vm.asrMode.collectAsStateWithLifecycle()
-    val coherePackState by vm.coherePackState.collectAsStateWithLifecycle()
-    val qwen3PackState by vm.qwen3PackState.collectAsStateWithLifecycle()
+    val kananaPackState by vm.kananaPackState.collectAsStateWithLifecycle()
     val diarizationEnabled by vm.diarizationEnabled.collectAsStateWithLifecycle()
     val speakerCountHint by vm.speakerCountHint.collectAsStateWithLifecycle()
 
@@ -601,8 +600,7 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
                 themePreference = themePreference,
                 onSelectTheme = vm::setThemePreference,
                 asrMode = asrMode,
-                coherePackState = coherePackState,
-                qwen3PackState = qwen3PackState,
+                kananaPackState = kananaPackState,
                 onSelectAsrMode = vm::selectAsrMode,
                 onStartPackDownload = vm::startPackDownload,
                 onCancelPackDownload = vm::cancelPackDownload,
@@ -631,8 +629,7 @@ private fun MalNoteSettingsSheet(
     themePreference: ThemePreference,
     onSelectTheme: (ThemePreference) -> Unit,
     asrMode: AsrModelMode,
-    coherePackState: ModelPackUiState,
-    qwen3PackState: ModelPackUiState,
+    kananaPackState: ModelPackUiState,
     onSelectAsrMode: (AsrModelMode) -> Unit,
     onStartPackDownload: (AsrModelMode) -> Unit,
     onCancelPackDownload: (AsrModelMode) -> Unit,
@@ -777,7 +774,7 @@ private fun MalNoteSettingsSheet(
                 }
             }
 
-            // Triple ASR engine selector (bundled SenseVoice + optional Cohere 2.0 Nano & Qwen3-ASR 0.6B packs)
+            // Dual ASR engine selector (bundled SenseVoice + optional Kakao Kanana 2.0 pack)
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = colors.canvas,
@@ -822,20 +819,12 @@ private fun MalNoteSettingsSheet(
                     }
 
                     ModelPackCompactRow(
-                        title = "Cohere 2.0 Nano",
-                        hint = "약 530 MB · 숫자/구두점 최강",
-                        state = coherePackState,
-                        onDownload = { onStartPackDownload(AsrModelMode.COHERE_NANO) },
-                        onCancel = { onCancelPackDownload(AsrModelMode.COHERE_NANO) },
-                        onDelete = { onDeletePack(AsrModelMode.COHERE_NANO) }
-                    )
-                    ModelPackCompactRow(
-                        title = "Qwen3-ASR 0.6B",
-                        hint = "약 941 MB · LLM 문맥/숫자",
-                        state = qwen3PackState,
-                        onDownload = { onStartPackDownload(AsrModelMode.QWEN3_ASR) },
-                        onCancel = { onCancelPackDownload(AsrModelMode.QWEN3_ASR) },
-                        onDelete = { onDeletePack(AsrModelMode.QWEN3_ASR) }
+                        title = "Kanana 2.0 (카카오 1.3B)",
+                        hint = "약 1.13 GB · 한국어 최상급 (ARM64)",
+                        state = kananaPackState,
+                        onDownload = { onStartPackDownload(AsrModelMode.KANANA_2) },
+                        onCancel = { onCancelPackDownload(AsrModelMode.KANANA_2) },
+                        onDelete = { onDeletePack(AsrModelMode.KANANA_2) }
                     )
 
                     Row(

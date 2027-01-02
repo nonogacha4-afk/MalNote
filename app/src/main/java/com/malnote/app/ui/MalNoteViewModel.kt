@@ -160,10 +160,9 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
         runCatching {
             val raw = prefs.getString("asr_mode", AsrModelMode.FAST_SENSEVOICE.name)
                 ?: AsrModelMode.FAST_SENSEVOICE.name
-            val saved = if (raw == "HIGH_PRECISION_WHISPER") {
-                AsrModelMode.FAST_SENSEVOICE
-            } else {
-                AsrModelMode.valueOf(raw)
+            val saved = when (raw) {
+                "HIGH_PRECISION_WHISPER", "COHERE_NANO", "QWEN3_ASR" -> AsrModelMode.FAST_SENSEVOICE
+                else -> AsrModelMode.valueOf(raw)
             }
             if (saved != AsrModelMode.FAST_SENSEVOICE && !packManager.isInstalled(saved)) {
                 AsrModelMode.FAST_SENSEVOICE
@@ -181,17 +180,13 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
             ModelPackUiState.NotInstalled
         }
 
-    private val _coherePackState = MutableStateFlow(initialPackState(AsrModelMode.COHERE_NANO))
-    val coherePackState: StateFlow<ModelPackUiState> = _coherePackState.asStateFlow()
-
-    private val _qwen3PackState = MutableStateFlow(initialPackState(AsrModelMode.QWEN3_ASR))
-    val qwen3PackState: StateFlow<ModelPackUiState> = _qwen3PackState.asStateFlow()
+    private val _kananaPackState = MutableStateFlow(initialPackState(AsrModelMode.KANANA_2))
+    val kananaPackState: StateFlow<ModelPackUiState> = _kananaPackState.asStateFlow()
 
     private val packDownloadJobs = mutableMapOf<AsrModelMode, Job>()
 
     private fun packStateFlow(mode: AsrModelMode): MutableStateFlow<ModelPackUiState>? = when (mode) {
-        AsrModelMode.COHERE_NANO -> _coherePackState
-        AsrModelMode.QWEN3_ASR -> _qwen3PackState
+        AsrModelMode.KANANA_2 -> _kananaPackState
         AsrModelMode.FAST_SENSEVOICE -> null
     }
 
@@ -245,8 +240,7 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
         prefs.edit().putString("asr_mode", mode.name).apply()
         _toastMessage.value = when (mode) {
             AsrModelMode.FAST_SENSEVOICE -> "기본 SenseVoice 고속 모드로 전환했어요."
-            AsrModelMode.COHERE_NANO -> "Cohere 2.0 Nano 고정밀 모드를 켰어요."
-            AsrModelMode.QWEN3_ASR -> "Qwen3-ASR 0.6B 문맥 고정밀 모드를 켰어요."
+            AsrModelMode.KANANA_2 -> "카카오 Kanana 2.0 한국어 고정밀 모드를 켰어요."
         }
     }
 

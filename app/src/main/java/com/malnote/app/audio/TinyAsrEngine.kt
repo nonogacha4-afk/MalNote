@@ -4,9 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import android.util.Log
 import com.k2fsa.sherpa.onnx.FeatureConfig
-import com.k2fsa.sherpa.onnx.OfflineCohereTranscribeModelConfig
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
-import com.k2fsa.sherpa.onnx.OfflineQwen3AsrModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
@@ -27,18 +25,14 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.File
 
 /**
- * Triple-engine 100% offline Korean ASR running natively inside `sherpa-onnx-2.0.4.aar`
- * with **Diarization-First** CAM++ Speaker Separation:
+ * Dual-engine 100% offline Korean ASR with **Diarization-First** CAM++ Speaker Separation:
  * 1. Decode raw DC-removed 16kHz PCM (no 8x noise boost)
  * 2. Run Pyannote 3.0 + CAM++ -> merge/filter/normalize turns in Blood (`diarize.blood`)
- * 3. Transcribe EACH speaker turn individually (splitting turns >25s at silence pauses so
- *    Cohere 2.0 Nano never exceeds its 35s window) using the active engine:
- *    - `SenseVoiceSmall INT8` (bundled)
- *    - `Cohere Transcribe 2.0 Nano INT8 (Android)` (optional pack, ITN + punctuation)
- *    - `Qwen3-ASR 0.6B INT8` (optional pack, LLM contextual ASR)
+ * 3. Transcribe EACH speaker turn individually (splitting turns >25s at silence pauses) using:
+ *    - `SenseVoiceSmall INT8` (bundled via `sherpa-onnx-2.0.4.aar`)
+ *    - `Kanana-2-o-1.3b` (optional pack: FP16 ONNX encoder on ORT + `llama.cpp` Q4_K_M GGUF)
  */
 class TinyAsrEngine(context: Context) : AsrEngine {
 
@@ -59,8 +53,7 @@ class TinyAsrEngine(context: Context) : AsrEngine {
     private val _isReady = MutableStateFlow(false)
     override val isReady: StateFlow<Boolean> = _isReady.asStateFlow()
 
-    private var recognizer: OfflineRecognizer? = null
-    private var loadedMode: AsrModelMode? = null
+    private var senseVoiceRecognizer: OfflineRecognizer? = null
 
     fun setMode(mode: AsrModelMode) {
         activeMode = mode
@@ -74,117 +67,64 @@ class TinyAsrEngine(context: Context) : AsrEngine {
         speakerCountHint = hint
     }
 
-    private fun resolveEffectiveMode(): AsrModelMode = when (activeMode) {
-        AsrModelMode.COHERE_NANO ->
-            if (packManager.isInstalled(AsrModelMode.COHERE_NANO)) AsrModelMode.COHERE_NANO
-            else AsrModelMode.FAST_SENSEVOICE
-        AsrModelMode.QWEN3_ASR ->
-            if (packManager.isInstalled(AsrModelMode.QWEN3_ASR)) AsrModelMode.QWEN3_ASR
-            else AsrModelMode.FAST_SENSEVOICE
-        AsrModelMode.FAST_SENSEVOICE -> AsrModelMode.FAST_SENSEVOICE
-    }
+    private fun resolveEffectiveMode(): AsrModelMode =
+        if (activeMode == AsrModelMode.KANANA_2 &&
+            KananaAsrBridge.isAvailable &&
+            packManager.isInstalled(AsrModelMode.KANANA_2)
+        ) {
+            AsrModelMode.KANANA_2
+        } else {
+            AsrModelMode.FAST_SENSEVOICE
+        }
 
-    private suspend fun ensureRecognizer(mode: AsrModelMode): OfflineRecognizer =
+    private suspend fun ensureSenseVoice(): OfflineRecognizer =
         withContext(Dispatchers.IO) {
             initMutex.withLock {
-                if (recognizer != null && loadedMode == mode) {
-                    return@withLock recognizer!!
-                }
-                // Release previous engine before loading a new model to keep RAM bounded
-                recognizer?.let { prev ->
-                    Log.i(TAG, "Releasing previous recognizer ($loadedMode) before loading $mode")
-                    runCatching { prev.release() }
-                    recognizer = null
-                    loadedMode = null
-                    _isReady.value = false
-                }
-
+                // Release Kanana before loading SenseVoice to keep RAM bounded
+                KananaAsrBridge.release()
+                senseVoiceRecognizer?.let { return@withLock it }
                 val t0 = SystemClock.elapsedRealtime()
-                val rec = when (mode) {
-                    AsrModelMode.COHERE_NANO -> buildCohereRecognizer()
-                    AsrModelMode.QWEN3_ASR -> buildQwen3Recognizer()
-                    AsrModelMode.FAST_SENSEVOICE -> buildSenseVoiceRecognizer()
-                }
-                recognizer = rec
-                loadedMode = mode
+                val config = OfflineRecognizerConfig(
+                    featConfig = FeatureConfig(
+                        sampleRate = AudioDecoder16k.TARGET_SAMPLE_RATE,
+                        featureDim = 80
+                    ),
+                    modelConfig = OfflineModelConfig(
+                        senseVoice = OfflineSenseVoiceModelConfig(
+                            model = "$SENSEVOICE_ASSET_DIR/model.int8.onnx",
+                            language = "ko",
+                            useInverseTextNormalization = true
+                        ),
+                        tokens = "$SENSEVOICE_ASSET_DIR/tokens.txt",
+                        numThreads = 4,
+                        debug = false,
+                        provider = "cpu"
+                    ),
+                    decodingMethod = "greedy_search"
+                )
+                Log.i(TAG, "Initializing SenseVoiceSmall INT8 (ko) from assets/$SENSEVOICE_ASSET_DIR ...")
+                val rec = OfflineRecognizer(assetManager = appContext.assets, config = config)
+                senseVoiceRecognizer = rec
                 _isReady.value = true
-                Log.i(TAG, "OfflineRecognizer ($mode) ready in ${SystemClock.elapsedRealtime() - t0}ms")
+                Log.i(TAG, "SenseVoice OfflineRecognizer ready in ${SystemClock.elapsedRealtime() - t0}ms")
                 rec
             }
         }
 
-    private fun buildSenseVoiceRecognizer(): OfflineRecognizer {
-        val config = OfflineRecognizerConfig(
-            featConfig = FeatureConfig(
-                sampleRate = AudioDecoder16k.TARGET_SAMPLE_RATE,
-                featureDim = 80
-            ),
-            modelConfig = OfflineModelConfig(
-                senseVoice = OfflineSenseVoiceModelConfig(
-                    model = "$SENSEVOICE_ASSET_DIR/model.int8.onnx",
-                    language = "ko",
-                    useInverseTextNormalization = true
-                ),
-                tokens = "$SENSEVOICE_ASSET_DIR/tokens.txt",
-                numThreads = 4,
-                debug = false,
-                provider = "cpu"
-            ),
-            decodingMethod = "greedy_search"
-        )
-        Log.i(TAG, "Initializing SenseVoiceSmall INT8 (ko) from assets/$SENSEVOICE_ASSET_DIR ...")
-        return OfflineRecognizer(assetManager = appContext.assets, config = config)
-    }
-
-    private fun buildCohereRecognizer(): OfflineRecognizer {
-        val dir = packManager.packDir(AsrModelMode.COHERE_NANO)
-        val config = OfflineRecognizerConfig(
-            featConfig = FeatureConfig(
-                sampleRate = AudioDecoder16k.TARGET_SAMPLE_RATE,
-                featureDim = 80
-            ),
-            modelConfig = OfflineModelConfig(
-                cohereTranscribe = OfflineCohereTranscribeModelConfig(
-                    encoder = File(dir, "encoder.onnx").absolutePath,
-                    decoder = File(dir, "decoder.onnx").absolutePath,
-                    language = "ko",
-                    usePunct = true,
-                    useItn = true
-                ),
-                tokens = File(dir, "tokens.txt").absolutePath,
-                numThreads = 4,
-                debug = false,
-                provider = "cpu"
-            ),
-            decodingMethod = "greedy_search"
-        )
-        Log.i(TAG, "Initializing Cohere Transcribe 2.0 Nano INT8 (ko, punct+ITN) from ${dir.absolutePath} ...")
-        return OfflineRecognizer(assetManager = null, config = config)
-    }
-
-    private fun buildQwen3Recognizer(): OfflineRecognizer {
-        val dir = packManager.packDir(AsrModelMode.QWEN3_ASR)
-        val config = OfflineRecognizerConfig(
-            featConfig = FeatureConfig(
-                sampleRate = AudioDecoder16k.TARGET_SAMPLE_RATE,
-                featureDim = 80
-            ),
-            modelConfig = OfflineModelConfig(
-                qwen3Asr = OfflineQwen3AsrModelConfig(
-                    convFrontend = File(dir, "conv_frontend.onnx").absolutePath,
-                    encoder = File(dir, "encoder.int8.onnx").absolutePath,
-                    decoder = File(dir, "decoder.int8.onnx").absolutePath,
-                    tokenizer = File(dir, "tokenizer").absolutePath
-                ),
-                numThreads = 4,
-                debug = false,
-                provider = "cpu"
-            ),
-            decodingMethod = "greedy_search"
-        )
-        Log.i(TAG, "Initializing Qwen3-ASR 0.6B INT8 from ${dir.absolutePath} ...")
-        return OfflineRecognizer(assetManager = null, config = config)
-    }
+    private suspend fun ensureKanana(): Boolean =
+        withContext(Dispatchers.IO) {
+            initMutex.withLock {
+                // Release SenseVoice before loading Kanana to keep RAM bounded
+                senseVoiceRecognizer?.let { prev ->
+                    runCatching { prev.release() }
+                    senseVoiceRecognizer = null
+                    _isReady.value = false
+                }
+                val ok = KananaAsrBridge.ensureLoaded(packManager.packDir(AsrModelMode.KANANA_2), numThreads = 4)
+                _isReady.value = ok
+                ok
+            }
+        }
 
     override suspend fun transcribeFile(audioPath: String): List<TranscriptSegment> =
         withContext(Dispatchers.IO) {
@@ -193,7 +133,11 @@ class TinyAsrEngine(context: Context) : AsrEngine {
             Log.i(TAG, "Decoded raw ${rawSamples.size} samples (16kHz) from $audioPath in ${SystemClock.elapsedRealtime() - tDecode0}ms")
             if (rawSamples.isEmpty()) return@withContext emptyList()
 
-            val effectiveMode = resolveEffectiveMode()
+            var effectiveMode = resolveEffectiveMode()
+            if (effectiveMode == AsrModelMode.KANANA_2 && !ensureKanana()) {
+                Log.w(TAG, "Kanana init failed; falling back to SenseVoice")
+                effectiveMode = AsrModelMode.FAST_SENSEVOICE
+            }
 
             // Phase 1: Diarization-First (Pyannote 3.0 + CAM++ on raw PCM -> Blood merge_speaker_turns)
             if (diarizationEnabled && rawSamples.size >= MIN_DIARIZE_SAMPLES) {
@@ -220,10 +164,10 @@ class TinyAsrEngine(context: Context) : AsrEngine {
         rawSamples: FloatArray,
         turns: List<SpeakerTurn>
     ): List<TranscriptSegment> {
-        val rec = ensureRecognizer(mode)
         val sr = AudioDecoder16k.TARGET_SAMPLE_RATE
         val padSamples = (sr * TURN_PAD_MS) / 1000
         val out = mutableListOf<TranscriptSegment>()
+        val rec = if (mode == AsrModelMode.FAST_SENSEVOICE) ensureSenseVoice() else null
 
         for (turn in turns) {
             val startIdx = ((turn.startMs * sr) / 1000L).toInt().minus(padSamples).coerceIn(0, rawSamples.size)
@@ -241,13 +185,17 @@ class TinyAsrEngine(context: Context) : AsrEngine {
                 val subStartMs = turn.startMs + ((s.toLong() * 1000L) / sr)
                 val subEndMs = (turn.startMs + ((e.toLong() * 1000L) / sr)).coerceAtLeast(subStartMs + 200L)
 
-                val decoded = decodeSlice(rec, slice)
-                if (decoded.cleanedText.isNotEmpty()) {
+                val cleaned = if (mode == AsrModelMode.KANANA_2) {
+                    KananaAsrBridge.transcribe(slice, maxTokens = 512)
+                } else {
+                    decodeSenseVoiceSlice(rec!!, slice).cleanedText
+                }
+                if (cleaned.isNotEmpty()) {
                     out.add(
                         TranscriptSegment(
                             startMs = if (subBoundaries.size == 2) turn.startMs else subStartMs,
                             endMs = if (subBoundaries.size == 2) turn.endMs.coerceAtLeast(turn.startMs + 200L) else subEndMs,
-                            text = "[화자 ${turn.speaker}] ${decoded.cleanedText}"
+                            text = "[화자 ${turn.speaker}] $cleaned"
                         )
                     )
                 }
@@ -261,9 +209,9 @@ class TinyAsrEngine(context: Context) : AsrEngine {
         mode: AsrModelMode,
         samples: FloatArray
     ): List<TranscriptSegment> {
-        val rec = ensureRecognizer(mode)
         val sr = AudioDecoder16k.TARGET_SAMPLE_RATE
         val boundaries = computeChunkBoundaries(samples, MIN_CHUNK_MS, MAX_CHUNK_MS)
+        val rec = if (mode == AsrModelMode.FAST_SENSEVOICE) ensureSenseVoice() else null
 
         val allSegments = mutableListOf<TranscriptSegment>()
         for (b in 0 until boundaries.lastIndex) {
@@ -274,19 +222,34 @@ class TinyAsrEngine(context: Context) : AsrEngine {
             val chunkDurMs = (slice.size.toLong() * 1000L) / sr
 
             if (slice.size >= sr / 4) {
-                val decoded = decodeSlice(rec, slice)
-                Log.i(
-                    TAG,
-                    "[$mode] Chunk offset=${offsetMs}ms len=${chunkDurMs}ms text='${decoded.cleanedText}' tokens=${decoded.filteredTokens.size}"
-                )
-                val built = TranscriptSegmentBuilder.buildSegments(
-                    tokens = decoded.filteredTokens,
-                    timestampsSec = decoded.filteredTimestamps,
-                    chunkOffsetMs = offsetMs,
-                    fallbackText = decoded.cleanedText,
-                    chunkDurationMs = chunkDurMs
-                )
-                allSegments.addAll(built)
+                if (mode == AsrModelMode.KANANA_2) {
+                    val text = KananaAsrBridge.transcribe(slice, maxTokens = 512)
+                    Log.i(TAG, "[Kanana] Chunk offset=${offsetMs}ms len=${chunkDurMs}ms text='$text'")
+                    if (text.isNotEmpty()) {
+                        allSegments.add(
+                            TranscriptSegment(
+                                startMs = offsetMs,
+                                endMs = (offsetMs + chunkDurMs).coerceAtLeast(offsetMs + 200L),
+                                text = text
+                            )
+                        )
+                    }
+                } else {
+                    val decoded = decodeSenseVoiceSlice(rec!!, slice)
+                    Log.i(
+                        TAG,
+                        "[SenseVoice] Chunk offset=${offsetMs}ms len=${chunkDurMs}ms text='${decoded.cleanedText}' tokens=${decoded.filteredTokens.size}"
+                    )
+                    allSegments.addAll(
+                        TranscriptSegmentBuilder.buildSegments(
+                            tokens = decoded.filteredTokens,
+                            timestampsSec = decoded.filteredTimestamps,
+                            chunkOffsetMs = offsetMs,
+                            fallbackText = decoded.cleanedText,
+                            chunkDurationMs = chunkDurMs
+                        )
+                    )
+                }
             }
         }
         Log.i(TAG, "[$mode] Transcription done: ${allSegments.size} segments")
@@ -327,7 +290,7 @@ class TinyAsrEngine(context: Context) : AsrEngine {
         val filteredTimestamps: FloatArray
     )
 
-    private fun decodeSlice(rec: OfflineRecognizer, slice: FloatArray): DecodedSliceResult {
+    private fun decodeSenseVoiceSlice(rec: OfflineRecognizer, slice: FloatArray): DecodedSliceResult {
         val stream = rec.createStream()
         return try {
             stream.acceptWaveform(slice, AudioDecoder16k.TARGET_SAMPLE_RATE)
@@ -354,9 +317,9 @@ class TinyAsrEngine(context: Context) : AsrEngine {
         emptyFlow()
 
     override fun release() {
-        runCatching { recognizer?.release() }
-        recognizer = null
-        loadedMode = null
+        runCatching { senseVoiceRecognizer?.release() }
+        senseVoiceRecognizer = null
+        KananaAsrBridge.release()
         speakerDiarizer.release()
         _isReady.value = false
     }

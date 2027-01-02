@@ -17,6 +17,7 @@ import kotlin.coroutines.coroutineContext
 
 data class PackFileSpec(
     val relativePath: String,
+    val url: String,
     val expectedBytes: Long,
     val minBytes: Long = (expectedBytes * 0.98).toLong().coerceAtLeast(1L)
 )
@@ -24,20 +25,16 @@ data class PackFileSpec(
 data class AsrModelPackSpec(
     val mode: AsrModelMode,
     val relativeDir: String,
-    val repoId: String,
     val displayName: String,
     val shortHint: String,
     val files: List<PackFileSpec>,
     val totalBytes: Long = files.sumOf { it.expectedBytes }
-) {
-    fun fileUrl(relativePath: String): String =
-        "https://huggingface.co/$repoId/resolve/main/$relativePath"
-}
+)
 
 /**
- * Unified on-demand pack manager for downloadable high-precision offline ASR models:
- * - `Cohere Transcribe 2.0 Nano INT8 (Android)` (~530 MB, 5 files)
- * - `Qwen3-ASR 0.6B INT8` (~941 MB, 6 files including `tokenizer/` subdirectory)
+ * Unified on-demand pack manager for downloadable high-precision offline ASR models.
+ * Currently manages Kakao `Kanana-2-o-1.3b` (`decoder.gguf` from Hugging Face +
+ * `kanana_audio_encoder.onnx` FP16 & `mel_filters.bin` from GitHub Release `kanana-pack-v1`).
  * Supports resume-friendly per-file `.part` downloads, atomic rename, cancellation, and deletion.
  */
 class AsrModelPackManager(
@@ -118,7 +115,7 @@ class AsrModelPackManager(
 
                 var conn: HttpURLConnection? = null
                 try {
-                    conn = (URL(spec.fileUrl(fs.relativePath)).openConnection() as HttpURLConnection).apply {
+                    conn = (URL(fs.url).openConnection() as HttpURLConnection).apply {
                         instanceFollowRedirects = true
                         connectTimeout = 15_000
                         readTimeout = 60_000
@@ -138,7 +135,6 @@ class AsrModelPackManager(
                             continue
                         }
                     } else if (code in 200..299) {
-                        // Server ignored Range or fresh download: overwrite .part from byte 0
                         existing = 0L
                     } else {
                         return@withContext Result.failure(
@@ -195,7 +191,6 @@ class AsrModelPackManager(
             }
             Result.success(Unit)
         } catch (ce: CancellationException) {
-            // Keep .part file so the next retry can resume seamlessly
             throw ce
         } catch (t: Throwable) {
             Result.failure(t)
@@ -204,43 +199,25 @@ class AsrModelPackManager(
 
     companion object {
         const val MODELS_DIR_NAME = "models"
+        const val KANANA_GH_BASE = "https://github.com/nonogacha4-afk/MalNote/releases/download/kanana-pack-v1"
+        const val KANANA_HF_DECODER =
+            "https://huggingface.co/JunhoKang/kanana-2-o-1.3b-asr-gguf/resolve/main/decoder.gguf"
 
-        val COHERE_SPEC = AsrModelPackSpec(
-            mode = AsrModelMode.COHERE_NANO,
-            relativeDir = "cohere-transcribe-2.0-nano-int8",
-            repoId = "MerriWit/sherpa-onnx-cohere-transcribe-2.0-nano-int8-android",
-            displayName = "Cohere 2.0 Nano",
-            shortHint = "약 530 MB · 숫자/구두점 최강",
+        val KANANA_SPEC = AsrModelPackSpec(
+            mode = AsrModelMode.KANANA_2,
+            relativeDir = "kanana-2-o-1.3b",
+            displayName = "Kanana 2.0",
+            shortHint = "약 1.13 GB · 카카오 한국어 특화",
             files = listOf(
-                PackFileSpec("encoder.onnx", 2_434_985L),
-                PackFileSpec("encoder.onnx.data", 371_791_872L),
-                PackFileSpec("decoder.onnx", 451_734L),
-                PackFileSpec("decoder.onnx.data", 180_408_320L),
-                PackFileSpec("tokens.txt", 207_432L)
+                PackFileSpec("decoder.gguf", KANANA_HF_DECODER, 946_011_552L),
+                PackFileSpec("kanana_audio_encoder.onnx", "$KANANA_GH_BASE/kanana_audio_encoder.onnx", 266_990_962L),
+                PackFileSpec("mel_filters.bin", "$KANANA_GH_BASE/mel_filters.bin", 102_912L)
             ),
-            totalBytes = 555_294_343L
-        )
-
-        val QWEN3_SPEC = AsrModelPackSpec(
-            mode = AsrModelMode.QWEN3_ASR,
-            relativeDir = "qwen3-asr-0.6b-int8",
-            repoId = "csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
-            displayName = "Qwen3-ASR 0.6B",
-            shortHint = "약 941 MB · LLM 문맥/숫자",
-            files = listOf(
-                PackFileSpec("conv_frontend.onnx", 44_148_281L),
-                PackFileSpec("encoder.int8.onnx", 182_491_662L),
-                PackFileSpec("decoder.int8.onnx", 755_914_231L),
-                PackFileSpec("tokenizer/merges.txt", 1_671_853L),
-                PackFileSpec("tokenizer/tokenizer_config.json", 12_487L),
-                PackFileSpec("tokenizer/vocab.json", 2_776_833L)
-            ),
-            totalBytes = 987_015_347L
+            totalBytes = 1_213_105_426L
         )
 
         val DEFAULT_SPECS: Map<AsrModelMode, AsrModelPackSpec> = mapOf(
-            AsrModelMode.COHERE_NANO to COHERE_SPEC,
-            AsrModelMode.QWEN3_ASR to QWEN3_SPEC
+            AsrModelMode.KANANA_2 to KANANA_SPEC
         )
     }
 }

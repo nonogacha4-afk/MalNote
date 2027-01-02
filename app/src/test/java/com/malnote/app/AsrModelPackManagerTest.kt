@@ -18,84 +18,58 @@ class AsrModelPackManagerTest {
     val tempFolder = TemporaryFolder()
 
     @Test
-    fun asrModelMode_exposesThreeLabelsInOrder() {
+    fun asrModelMode_exposesTwoLabelsInOrder() {
         assertEquals(
-            listOf("SenseVoice", "Cohere 2.0", "Qwen3-ASR"),
+            listOf("SenseVoice", "Kanana 2.0"),
             AsrModelMode.entries.map { it.label }
         )
     }
 
     @Test
-    fun defaultSpecs_haveExactExpectedByteTotals() {
-        assertEquals(555_294_343L, AsrModelPackManager.COHERE_SPEC.totalBytes)
-        assertEquals(5, AsrModelPackManager.COHERE_SPEC.files.size)
-        assertEquals(987_015_347L, AsrModelPackManager.QWEN3_SPEC.totalBytes)
-        assertEquals(6, AsrModelPackManager.QWEN3_SPEC.files.size)
+    fun kananaSpec_hasExactExpectedByteTotalAndUrls() {
+        val spec = AsrModelPackManager.KANANA_SPEC
+        assertEquals(3, spec.files.size)
+        assertEquals(1_213_105_426L, spec.totalBytes)
+        assertTrue(spec.files.first { it.relativePath == "decoder.gguf" }.url.startsWith("https://huggingface.co/"))
+        assertTrue(spec.files.first { it.relativePath == "kanana_audio_encoder.onnx" }.url.contains("kanana-pack-v1"))
+        assertTrue(spec.files.first { it.relativePath == "mel_filters.bin" }.url.contains("kanana-pack-v1"))
     }
 
     @Test
-    fun isInstalled_validatesAllFilesAndNestedTokenizerDir() {
+    fun isInstalled_validatesAllThreeKananaFilesAndDeletesCleanly() {
         val root = tempFolder.newFolder("models")
-        val fakeCohere = AsrModelPackSpec(
-            mode = AsrModelMode.COHERE_NANO,
-            relativeDir = "cohere",
-            repoId = "test/cohere",
-            displayName = "Cohere Test",
+        val fakeKanana = AsrModelPackSpec(
+            mode = AsrModelMode.KANANA_2,
+            relativeDir = "kanana",
+            displayName = "Kanana Test",
             shortHint = "test",
             files = listOf(
-                PackFileSpec("encoder.onnx", 100L, minBytes = 100L),
-                PackFileSpec("encoder.onnx.data", 200L, minBytes = 200L)
-            )
-        )
-        val fakeQwen = AsrModelPackSpec(
-            mode = AsrModelMode.QWEN3_ASR,
-            relativeDir = "qwen3",
-            repoId = "test/qwen3",
-            displayName = "Qwen3 Test",
-            shortHint = "test",
-            files = listOf(
-                PackFileSpec("encoder.int8.onnx", 150L, minBytes = 150L),
-                PackFileSpec("tokenizer/vocab.json", 50L, minBytes = 50L)
+                PackFileSpec("decoder.gguf", "https://example.com/dec.gguf", 100L, minBytes = 100L),
+                PackFileSpec("kanana_audio_encoder.onnx", "https://example.com/enc.onnx", 200L, minBytes = 200L),
+                PackFileSpec("mel_filters.bin", "https://example.com/mel.bin", 50L, minBytes = 50L)
             )
         )
         val mgr = AsrModelPackManager(
             modelsRootDir = root,
-            specsByMode = mapOf(
-                AsrModelMode.COHERE_NANO to fakeCohere,
-                AsrModelMode.QWEN3_ASR to fakeQwen
-            )
+            specsByMode = mapOf(AsrModelMode.KANANA_2 to fakeKanana)
         )
 
-        assertFalse(mgr.isInstalled(AsrModelMode.COHERE_NANO))
-        assertFalse(mgr.isInstalled(AsrModelMode.QWEN3_ASR))
-        assertEquals(0L, mgr.installedBytes(AsrModelMode.COHERE_NANO))
+        assertFalse(mgr.isInstalled(AsrModelMode.KANANA_2))
+        assertEquals(0L, mgr.installedBytes(AsrModelMode.KANANA_2))
 
-        // Partial / truncated Cohere pack
-        val cohereDir = mgr.packDir(AsrModelMode.COHERE_NANO).apply { mkdirs() }
-        File(cohereDir, "encoder.onnx").writeBytes(ByteArray(100))
-        File(cohereDir, "encoder.onnx.data").writeBytes(ByteArray(50))
-        assertFalse(mgr.isInstalled(AsrModelMode.COHERE_NANO))
-        assertEquals(150L, mgr.installedBytes(AsrModelMode.COHERE_NANO))
+        val dir = mgr.packDir(AsrModelMode.KANANA_2).apply { mkdirs() }
+        File(dir, "decoder.gguf").writeBytes(ByteArray(100))
+        File(dir, "kanana_audio_encoder.onnx").writeBytes(ByteArray(150))
+        File(dir, "mel_filters.bin").writeBytes(ByteArray(50))
+        assertFalse(mgr.isInstalled(AsrModelMode.KANANA_2))
+        assertEquals(300L, mgr.installedBytes(AsrModelMode.KANANA_2))
 
-        // Complete Cohere pack
-        File(cohereDir, "encoder.onnx.data").writeBytes(ByteArray(200))
-        assertTrue(mgr.isInstalled(AsrModelMode.COHERE_NANO))
-        assertEquals(300L, mgr.installedBytes(AsrModelMode.COHERE_NANO))
+        File(dir, "kanana_audio_encoder.onnx").writeBytes(ByteArray(200))
+        assertTrue(mgr.isInstalled(AsrModelMode.KANANA_2))
+        assertEquals(350L, mgr.installedBytes(AsrModelMode.KANANA_2))
 
-        // Nested tokenizer/ subdirectory check for Qwen3
-        val qwenDir = mgr.packDir(AsrModelMode.QWEN3_ASR).apply { mkdirs() }
-        File(qwenDir, "encoder.int8.onnx").writeBytes(ByteArray(150))
-        assertFalse(mgr.isInstalled(AsrModelMode.QWEN3_ASR))
-
-        val tokDir = File(qwenDir, "tokenizer").apply { mkdirs() }
-        File(tokDir, "vocab.json").writeBytes(ByteArray(50))
-        assertTrue(mgr.isInstalled(AsrModelMode.QWEN3_ASR))
-        assertEquals(200L, mgr.installedBytes(AsrModelMode.QWEN3_ASR))
-
-        // Delete only Cohere; Qwen3 remains installed
-        assertTrue(mgr.deletePack(AsrModelMode.COHERE_NANO))
-        assertFalse(mgr.isInstalled(AsrModelMode.COHERE_NANO))
-        assertEquals(0L, mgr.installedBytes(AsrModelMode.COHERE_NANO))
-        assertTrue(mgr.isInstalled(AsrModelMode.QWEN3_ASR))
+        assertTrue(mgr.deletePack(AsrModelMode.KANANA_2))
+        assertFalse(mgr.isInstalled(AsrModelMode.KANANA_2))
+        assertEquals(0L, mgr.installedBytes(AsrModelMode.KANANA_2))
     }
 }

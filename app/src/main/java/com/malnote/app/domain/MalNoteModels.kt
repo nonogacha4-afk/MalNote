@@ -101,8 +101,7 @@ enum class ThemePreference(val label: String) {
 
 enum class AsrModelMode(val label: String) {
     FAST_SENSEVOICE("SenseVoice"),
-    COHERE_NANO("Cohere 2.0"),
-    QWEN3_ASR("Qwen3-ASR")
+    KANANA_2("Kanana 2.0")
 }
 
 enum class SpeakerCountHint(val label: String, val numClusters: Int) {
