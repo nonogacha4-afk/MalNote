@@ -10,7 +10,6 @@ import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
 import com.malnote.app.bridge.BloodNativeBridge
 import com.malnote.app.domain.AsrEngine
-import com.malnote.app.domain.AsrModelMode
 import com.malnote.app.domain.SpeakerAttributionEngine
 import com.malnote.app.domain.SpeakerCountHint
 import com.malnote.app.domain.SpeakerTurn
@@ -27,22 +26,17 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
- * Dual-engine 100% offline Korean ASR with **Diarization-First** CAM++ Speaker Separation:
- * 1. Decode raw DC-removed 16kHz PCM (no 8x noise boost)
- * 2. Run Pyannote 3.0 + CAM++ -> merge/filter/normalize turns in Blood (`diarize.blood`)
- * 3. Transcribe EACH speaker turn individually (splitting turns >25s at silence pauses) using:
- *    - `SenseVoiceSmall INT8` (bundled via `sherpa-onnx-2.0.4.aar`)
- *    - `Kanana-2-o-1.3b` (optional pack: FP16 ONNX encoder on ORT + `llama.cpp` Q4_K_M GGUF)
+ * Fast 100% offline Korean ASR powered by bundled `SenseVoiceSmall INT8` (`sherpa-onnx-2.0.4.aar`):
+ * - Supports live caption previews & progressive recording chunks via [transcribePcmSlice]
+ * - Uses OOM-free streaming chunked decoding via [transcribeFile] (safe for 60-min+ meetings)
+ * - Provides 5-minute windowed `CAM++` speaker diarization via [diarizeFileWindowed]
  */
 class TinyAsrEngine(context: Context) : AsrEngine {
 
     private val appContext = context.applicationContext
-    private val packManager = AsrModelPackManager(appContext)
     private val speakerDiarizer = SpeakerDiarizer(appContext)
     private val initMutex = Mutex()
-
-    @Volatile
-    private var activeMode: AsrModelMode = AsrModelMode.FAST_SENSEVOICE
+    private val decodeMutex = Mutex()
 
     @Volatile
     private var diarizationEnabled: Boolean = true
@@ -55,10 +49,6 @@ class TinyAsrEngine(context: Context) : AsrEngine {
 
     private var senseVoiceRecognizer: OfflineRecognizer? = null
 
-    fun setMode(mode: AsrModelMode) {
-        activeMode = mode
-    }
-
     fun setDiarizationEnabled(enabled: Boolean) {
         diarizationEnabled = enabled
     }
@@ -67,21 +57,9 @@ class TinyAsrEngine(context: Context) : AsrEngine {
         speakerCountHint = hint
     }
 
-    private fun resolveEffectiveMode(): AsrModelMode =
-        if (activeMode == AsrModelMode.KANANA_2 &&
-            KananaAsrBridge.isAvailable &&
-            packManager.isInstalled(AsrModelMode.KANANA_2)
-        ) {
-            AsrModelMode.KANANA_2
-        } else {
-            AsrModelMode.FAST_SENSEVOICE
-        }
-
     private suspend fun ensureSenseVoice(): OfflineRecognizer =
         withContext(Dispatchers.IO) {
             initMutex.withLock {
-                // Release Kanana before loading SenseVoice to keep RAM bounded
-                KananaAsrBridge.release()
                 senseVoiceRecognizer?.let { return@withLock it }
                 val t0 = SystemClock.elapsedRealtime()
                 val config = OfflineRecognizerConfig(
@@ -111,149 +89,112 @@ class TinyAsrEngine(context: Context) : AsrEngine {
             }
         }
 
-    private suspend fun ensureKanana(): Boolean =
-        withContext(Dispatchers.IO) {
-            initMutex.withLock {
-                // Release SenseVoice before loading Kanana to keep RAM bounded
-                senseVoiceRecognizer?.let { prev ->
-                    runCatching { prev.release() }
-                    senseVoiceRecognizer = null
-                    _isReady.value = false
-                }
-                val ok = KananaAsrBridge.ensureLoaded(packManager.packDir(AsrModelMode.KANANA_2), numThreads = 4)
-                _isReady.value = ok
-                ok
-            }
-        }
-
-    override suspend fun transcribeFile(audioPath: String): List<TranscriptSegment> =
-        withContext(Dispatchers.IO) {
-            val tDecode0 = SystemClock.elapsedRealtime()
-            val rawSamples = AudioDecoder16k.decodeRaw16kMonoFloat(audioPath)
-            Log.i(TAG, "Decoded raw ${rawSamples.size} samples (16kHz) from $audioPath in ${SystemClock.elapsedRealtime() - tDecode0}ms")
-            if (rawSamples.isEmpty()) return@withContext emptyList()
-
-            var effectiveMode = resolveEffectiveMode()
-            if (effectiveMode == AsrModelMode.KANANA_2 && !ensureKanana()) {
-                Log.w(TAG, "Kanana init failed; falling back to SenseVoice")
-                effectiveMode = AsrModelMode.FAST_SENSEVOICE
-            }
-
-            // Phase 1: Diarization-First (Pyannote 3.0 + CAM++ on raw PCM -> Blood merge_speaker_turns)
-            if (diarizationEnabled && rawSamples.size >= MIN_DIARIZE_SAMPLES) {
-                val rawTurns = runCatching { speakerDiarizer.diarize(rawSamples, speakerCountHint) }
-                    .onFailure { err -> Log.w(TAG, "CAM++ diarization skipped: ${err.message}") }
-                    .getOrDefault(emptyList())
-                val mergedTurns = SpeakerAttributionEngine.mergeSpeakerTurns(rawTurns)
-                Log.i(TAG, "Blood merged speaker turns: ${rawTurns.size} -> ${mergedTurns.size}")
-                if (mergedTurns.isNotEmpty()) {
-                    val turnSegments = transcribeTurns(effectiveMode, rawSamples, mergedTurns)
-                    if (turnSegments.isNotEmpty()) {
-                        return@withContext turnSegments
-                    }
-                }
-            }
-
-            // Fallback (diarization OFF, clip < 2s, or 0 turns detected): silence-boundary chunked ASR
-            val normSamples = AudioDecoder16k.normalizeSpeechPcm(rawSamples.copyOf())
-            transcribeChunked(effectiveMode, normSamples)
-        }
-
-    private suspend fun transcribeTurns(
-        mode: AsrModelMode,
-        rawSamples: FloatArray,
-        turns: List<SpeakerTurn>
-    ): List<TranscriptSegment> {
+    /**
+     * Transcribes an in-memory 16kHz float PCM slice (used for live captions and progressive
+     * background chunk transcription during 60-minute meetings).
+     */
+    suspend fun transcribePcmSlice(
+        samples16k: FloatArray,
+        offsetMs: Long = 0L
+    ): List<TranscriptSegment> = withContext(Dispatchers.IO) {
+        if (samples16k.size < AudioDecoder16k.TARGET_SAMPLE_RATE / 4) return@withContext emptyList()
+        val rec = ensureSenseVoice()
+        val norm = AudioDecoder16k.normalizeSpeechPcm(samples16k.copyOf())
         val sr = AudioDecoder16k.TARGET_SAMPLE_RATE
-        val padSamples = (sr * TURN_PAD_MS) / 1000
-        val out = mutableListOf<TranscriptSegment>()
-        val rec = if (mode == AsrModelMode.FAST_SENSEVOICE) ensureSenseVoice() else null
-
-        for (turn in turns) {
-            val startIdx = ((turn.startMs * sr) / 1000L).toInt().minus(padSamples).coerceIn(0, rawSamples.size)
-            val endIdx = ((turn.endMs * sr) / 1000L).toInt().plus(padSamples).coerceIn(startIdx, rawSamples.size)
-            if (endIdx - startIdx < sr / 5) continue
-
-            val turnPcm = AudioDecoder16k.normalizeSpeechPcm(rawSamples.copyOfRange(startIdx, endIdx))
-            val subBoundaries = computeChunkBoundaries(turnPcm, MIN_TURN_CHUNK_MS, MAX_TURN_CHUNK_MS)
-
-            for (b in 0 until subBoundaries.lastIndex) {
-                val s = subBoundaries[b]
-                val e = subBoundaries[b + 1]
-                val slice = turnPcm.copyOfRange(s, e)
-                if (slice.size < sr / 5) continue
-                val subStartMs = turn.startMs + ((s.toLong() * 1000L) / sr)
-                val subEndMs = (turn.startMs + ((e.toLong() * 1000L) / sr)).coerceAtLeast(subStartMs + 200L)
-
-                val cleaned = if (mode == AsrModelMode.KANANA_2) {
-                    KananaAsrBridge.transcribe(slice, maxTokens = 512)
-                } else {
-                    decodeSenseVoiceSlice(rec!!, slice).cleanedText
-                }
-                if (cleaned.isNotEmpty()) {
-                    out.add(
-                        TranscriptSegment(
-                            startMs = if (subBoundaries.size == 2) turn.startMs else subStartMs,
-                            endMs = if (subBoundaries.size == 2) turn.endMs.coerceAtLeast(turn.startMs + 200L) else subEndMs,
-                            text = "[화자 ${turn.speaker}] $cleaned"
-                        )
-                    )
-                }
-            }
+        val chunkDurMs = (norm.size.toLong() * 1000L) / sr
+        decodeMutex.withLock {
+            val decoded = decodeSenseVoiceSlice(rec, norm)
+            if (decoded.cleanedText.isBlank()) return@withLock emptyList()
+            TranscriptSegmentBuilder.buildSegments(
+                tokens = decoded.filteredTokens,
+                timestampsSec = decoded.filteredTimestamps,
+                chunkOffsetMs = offsetMs,
+                fallbackText = decoded.cleanedText,
+                chunkDurationMs = chunkDurMs
+            )
         }
-        Log.i(TAG, "[$mode] Diarization-first turn decode complete: ${out.size} segments")
-        return out
     }
 
-    private suspend fun transcribeChunked(
-        mode: AsrModelMode,
-        samples: FloatArray
-    ): List<TranscriptSegment> {
-        val sr = AudioDecoder16k.TARGET_SAMPLE_RATE
-        val boundaries = computeChunkBoundaries(samples, MIN_CHUNK_MS, MAX_CHUNK_MS)
-        val rec = if (mode == AsrModelMode.FAST_SENSEVOICE) ensureSenseVoice() else null
+    /**
+     * OOM-free streaming transcription for files of any length (e.g., 60-minute imported recordings).
+     */
+    override suspend fun transcribeFile(audioPath: String): List<TranscriptSegment> =
+        withContext(Dispatchers.IO) {
+            val rec = ensureSenseVoice()
+            val sr = AudioDecoder16k.TARGET_SAMPLE_RATE
+            val allSegments = mutableListOf<TranscriptSegment>()
 
-        val allSegments = mutableListOf<TranscriptSegment>()
-        for (b in 0 until boundaries.lastIndex) {
-            val start = boundaries[b]
-            val end = boundaries[b + 1]
-            val slice = samples.copyOfRange(start, end)
-            val offsetMs = (start.toLong() * 1000L) / sr
-            val chunkDurMs = (slice.size.toLong() * 1000L) / sr
-
-            if (slice.size >= sr / 4) {
-                if (mode == AsrModelMode.KANANA_2) {
-                    val text = KananaAsrBridge.transcribe(slice, maxTokens = 512)
-                    Log.i(TAG, "[Kanana] Chunk offset=${offsetMs}ms len=${chunkDurMs}ms text='$text'")
-                    if (text.isNotEmpty()) {
-                        allSegments.add(
-                            TranscriptSegment(
-                                startMs = offsetMs,
-                                endMs = (offsetMs + chunkDurMs).coerceAtLeast(offsetMs + 200L),
-                                text = text
+            AudioDecoder16k.decodeChunked16kMonoFloat(
+                audioPath = audioPath,
+                chunkSeconds = STREAM_CHUNK_SECONDS
+            ) { chunkIndex, offsetMs, rawChunk ->
+                if (rawChunk.size < sr / 4) return@decodeChunked16kMonoFloat
+                val norm = AudioDecoder16k.normalizeSpeechPcm(rawChunk)
+                val boundaries = computeChunkBoundaries(norm, MIN_CHUNK_MS, MAX_CHUNK_MS)
+                for (b in 0 until boundaries.lastIndex) {
+                    val s = boundaries[b]
+                    val e = boundaries[b + 1]
+                    val slice = norm.copyOfRange(s, e)
+                    if (slice.size < sr / 4) continue
+                    val subOffsetMs = offsetMs + ((s.toLong() * 1000L) / sr)
+                    val chunkDurMs = (slice.size.toLong() * 1000L) / sr
+                    val decoded = decodeMutex.withLock { decodeSenseVoiceSlice(rec, slice) }
+                    if (decoded.cleanedText.isNotBlank()) {
+                        allSegments.addAll(
+                            TranscriptSegmentBuilder.buildSegments(
+                                tokens = decoded.filteredTokens,
+                                timestampsSec = decoded.filteredTimestamps,
+                                chunkOffsetMs = subOffsetMs,
+                                fallbackText = decoded.cleanedText,
+                                chunkDurationMs = chunkDurMs
                             )
                         )
                     }
-                } else {
-                    val decoded = decodeSenseVoiceSlice(rec!!, slice)
-                    Log.i(
-                        TAG,
-                        "[SenseVoice] Chunk offset=${offsetMs}ms len=${chunkDurMs}ms text='${decoded.cleanedText}' tokens=${decoded.filteredTokens.size}"
-                    )
-                    allSegments.addAll(
-                        TranscriptSegmentBuilder.buildSegments(
-                            tokens = decoded.filteredTokens,
-                            timestampsSec = decoded.filteredTimestamps,
-                            chunkOffsetMs = offsetMs,
-                            fallbackText = decoded.cleanedText,
-                            chunkDurationMs = chunkDurMs
-                        )
-                    )
                 }
+                Log.i(TAG, "[SenseVoice] Stream chunk #$chunkIndex @${offsetMs}ms done -> total=${allSegments.size} segments")
             }
+            allSegments
         }
-        Log.i(TAG, "[$mode] Transcription done: ${allSegments.size} segments")
-        return allSegments
+
+    /**
+     * Runs Pyannote 3.0 + CAM++ speaker diarization in 5-minute streaming windows so even
+     * 60-minute recordings stay well within mobile RAM limits.
+     */
+    suspend fun diarizeFileWindowed(
+        audioPath: String,
+        speakerCountHint: SpeakerCountHint = this.speakerCountHint,
+        windowSeconds: Int = DIARIZE_WINDOW_SECONDS,
+        onProgress: (windowIndex: Int, totalEstimate: Int) -> Unit = { _, _ -> }
+    ): List<SpeakerTurn> = withContext(Dispatchers.IO) {
+        val rawTurnsAll = mutableListOf<SpeakerTurn>()
+        val estWindows = AudioDecoder16k.estimateWindowCount(audioPath, windowSeconds)
+        var winCount = 0
+
+        AudioDecoder16k.decodeChunked16kMonoFloat(
+            audioPath = audioPath,
+            chunkSeconds = windowSeconds
+        ) { chunkIdx, offsetMs, rawWindow ->
+            winCount = chunkIdx + 1
+            onProgress(winCount, maxOf(estWindows, winCount))
+            if (rawWindow.size < MIN_DIARIZE_SAMPLES) return@decodeChunked16kMonoFloat
+            val windowTurns = runCatching {
+                speakerDiarizer.diarize(rawWindow, speakerCountHint)
+            }.onFailure { err ->
+                Log.w(TAG, "Window #$winCount diarization failed: ${err.message}")
+            }.getOrDefault(emptyList())
+            val mergedWin = SpeakerAttributionEngine.mergeSpeakerTurns(windowTurns)
+            mergedWin.forEach { t ->
+                rawTurnsAll.add(
+                    SpeakerTurn(
+                        startMs = t.startMs + offsetMs,
+                        endMs = t.endMs + offsetMs,
+                        speaker = t.speaker
+                    )
+                )
+            }
+            Log.i(TAG, "CAM++ window #$winCount @${offsetMs}ms: ${mergedWin.size} turns")
+        }
+        SpeakerAttributionEngine.mergeSpeakerTurns(rawTurnsAll)
     }
 
     private fun computeChunkBoundaries(
@@ -319,8 +260,13 @@ class TinyAsrEngine(context: Context) : AsrEngine {
     override fun release() {
         runCatching { senseVoiceRecognizer?.release() }
         senseVoiceRecognizer = null
-        KananaAsrBridge.release()
         speakerDiarizer.release()
+        _isReady.value = false
+    }
+
+    fun releaseAsrOnly() {
+        runCatching { senseVoiceRecognizer?.release() }
+        senseVoiceRecognizer = null
         _isReady.value = false
     }
 
@@ -328,12 +274,11 @@ class TinyAsrEngine(context: Context) : AsrEngine {
         private const val TAG = "MalNoteASR"
         private const val SENSEVOICE_ASSET_DIR = "sensevoice-ko"
         private const val FRAME_MS = 100
+        private const val STREAM_CHUNK_SECONDS = 24
         private const val MIN_CHUNK_MS = 18_000
         private const val MAX_CHUNK_MS = 26_000
-        private const val MIN_TURN_CHUNK_MS = 18_000
-        private const val MAX_TURN_CHUNK_MS = 25_000
+        private const val DIARIZE_WINDOW_SECONDS = 300 // 5 minutes
         private const val MIN_DIARIZE_SAMPLES = 32_000 // 2 seconds
-        private const val TURN_PAD_MS = 120
         private val TAG_REGEX = Regex("""<\|[^|]*\|>""")
 
         internal fun stripSenseVoiceTags(raw: String): String =

@@ -1,35 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cross-compiles MalNote's Kanana-2-o-1.3b JNI library (arm64-v8a) using Android NDK r27c,
-# llama.cpp (static), and ORT C API v17 loaded dynamically from sherpa-onnx's libonnxruntime.so.
+# Cross-compiles MalNote's text-only llama.cpp JNI library (arm64-v8a) for offline
+# Kanana-nano-2.1B-Instruct meeting minutes summarization using Android NDK r27c.
 
 NDK="${ANDROID_NDK_HOME:-/opt/android-ndk-r27c}"
-BUILD_ROOT="/tmp/kanana-build"
+BUILD_ROOT="/tmp/llm-build"
 PROJECT_WIN="/mnt/c/Users/cail0/AndroidStudioProjects/MalNote"
-SRC_CPP="$PROJECT_WIN/kanana-jni/kanana_jni.cpp"
-OUT_SO="$PROJECT_WIN/app/src/main/jniLibs/arm64-v8a/libkanana_jni.so"
-LLAMA_BASE="https://huggingface.co/JunhoKang/kanana-2-o-1.3b-asr-gguf/resolve/main"
+SRC_CPP="$PROJECT_WIN/llm-jni/malnote_llm_jni.cpp"
+OUT_SO="$PROJECT_WIN/app/src/main/jniLibs/arm64-v8a/libmalnote_llm_jni.so"
+LLAMA_URL="https://huggingface.co/JunhoKang/kanana-2-o-1.3b-asr-gguf/resolve/main/llama.tar.gz"
 
-mkdir -p "$BUILD_ROOT/include" "$BUILD_ROOT/wrapper"
+mkdir -p "$BUILD_ROOT/wrapper"
 
 if [ ! -f "$BUILD_ROOT/llama.tar.gz" ]; then
     echo "Downloading llama.tar.gz..."
-    curl -sSL --fail -o "$BUILD_ROOT/llama.tar.gz" "$LLAMA_BASE/llama.tar.gz"
+    curl -sSL --fail -o "$BUILD_ROOT/llama.tar.gz" "$LLAMA_URL"
 fi
 if [ ! -d "$BUILD_ROOT/llama/include" ]; then
     mkdir -p "$BUILD_ROOT/llama"
     tar xzf "$BUILD_ROOT/llama.tar.gz" --strip-components=1 -C "$BUILD_ROOT/llama"
 fi
-if [ ! -f "$BUILD_ROOT/include/onnxruntime_c_api.h" ]; then
-    echo "Downloading onnxruntime_c_api.h (v1.17.1)..."
-    curl -sSL --fail -o "$BUILD_ROOT/include/onnxruntime_c_api.h" \
-        "https://raw.githubusercontent.com/microsoft/onnxruntime/v1.17.1/include/onnxruntime/core/session/onnxruntime_c_api.h"
-fi
 
 cat > "$BUILD_ROOT/wrapper/CMakeLists.txt" <<'EOF'
 cmake_minimum_required(VERSION 3.18)
-project(kanana_jni LANGUAGES C CXX)
+project(malnote_llm_jni LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -46,16 +41,15 @@ set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
 set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
-add_subdirectory(/tmp/kanana-build/llama /tmp/kanana-build/llama-out)
+add_subdirectory(/tmp/llm-build/llama /tmp/llm-build/llama-out)
 
-add_library(kanana_jni SHARED /mnt/c/Users/cail0/AndroidStudioProjects/MalNote/kanana-jni/kanana_jni.cpp)
-target_include_directories(kanana_jni PRIVATE
-    /tmp/kanana-build/include
-    /tmp/kanana-build/llama/include
-    /tmp/kanana-build/llama/ggml/include
+add_library(malnote_llm_jni SHARED /mnt/c/Users/cail0/AndroidStudioProjects/MalNote/llm-jni/malnote_llm_jni.cpp)
+target_include_directories(malnote_llm_jni PRIVATE
+    /tmp/llm-build/llama/include
+    /tmp/llm-build/llama/ggml/include
 )
-target_compile_options(kanana_jni PRIVATE -O3 -fvisibility=hidden)
-target_link_libraries(kanana_jni PRIVATE llama log dl m)
+target_compile_options(malnote_llm_jni PRIVATE -O3 -fvisibility=hidden)
+target_link_libraries(malnote_llm_jni PRIVATE llama log dl m)
 EOF
 
 cmake -G Ninja -S "$BUILD_ROOT/wrapper" -B "$BUILD_ROOT/cmake-arm64" \
@@ -65,10 +59,10 @@ cmake -G Ninja -S "$BUILD_ROOT/wrapper" -B "$BUILD_ROOT/cmake-arm64" \
     -DANDROID_PLATFORM=android-26 \
     -DANDROID_STL=c++_static
 
-cmake --build "$BUILD_ROOT/cmake-arm64" --target kanana_jni -j"$(nproc)"
+cmake --build "$BUILD_ROOT/cmake-arm64" --target malnote_llm_jni -j"$(nproc)"
 
 mkdir -p "$(dirname "$OUT_SO")"
-cp -f "$BUILD_ROOT/cmake-arm64/libkanana_jni.so" "$OUT_SO"
+cp -f "$BUILD_ROOT/cmake-arm64/libmalnote_llm_jni.so" "$OUT_SO"
 "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$OUT_SO"
 
 ls -lh "$OUT_SO"

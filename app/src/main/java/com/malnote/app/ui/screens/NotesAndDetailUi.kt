@@ -626,6 +626,11 @@ fun NoteDetailSheet(
     segments: List<TranscriptSegment>,
     audioState: AudioSessionState,
     isTranscribing: Boolean = false,
+    isDiarizing: Boolean = false,
+    summaryText: String? = null,
+    isSummarizing: Boolean = false,
+    summaryProgressLabel: String? = null,
+    isLlmInstalled: Boolean = false,
     playbackDurationMs: Long,
     bottomInset: Dp,
     onTogglePlay: () -> Unit,
@@ -633,6 +638,10 @@ fun NoteDetailSheet(
     onSeekTo: (Long) -> Unit,
     onSkipBy: (Long) -> Unit,
     onRetranscribe: () -> Unit = {},
+    onDiarize: () -> Unit = {},
+    onSummarize: () -> Unit = {},
+    onApplySuggestedTitle: (String) -> Unit = {},
+    onCopySummary: (String) -> Unit = {},
     onSaveMeta: (String, String) -> Unit,
     onUpdateSegment: (Long, String) -> Unit,
     onAddMemoSegment: (Long, String) -> Unit,
@@ -652,6 +661,7 @@ fun NoteDetailSheet(
     var showAddMemoDialog by remember { mutableStateOf(false) }
     var showShareDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var detailTabIndex by remember(note.id) { mutableStateOf(0) } // 0 = 전체 녹취, 1 = 회의록 요약
 
     val dateText = remember(note.createdAtMillis) {
         Instant.ofEpochMilli(note.createdAtMillis)
@@ -786,6 +796,180 @@ fun NoteDetailSheet(
                 }
             }
 
+            // 2-way segmented switch: 전체 녹취 | 회의록 요약
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surfaceSecondary)
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                listOf("전체 녹취", "회의록 요약").forEachIndexed { idx, label ->
+                    val selected = detailTabIndex == idx
+                    ApplePressSurface(
+                        onClick = { detailTabIndex = idx },
+                        pressedScale = 0.97f,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) colors.surface else Color.Transparent)
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (selected) colors.inkPrimary else colors.inkSecondary,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                        )
+                    }
+                }
+            }
+
+            if (detailTabIndex == 1) {
+                // Offline Kanana-nano 2.1B Map-Reduce Meeting Minutes tab
+                val suggestedTitle = remember(summaryText) {
+                    summaryText?.let { com.malnote.app.domain.MeetingSummaryEngine.extractSuggestedTitle(it) }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    when {
+                        isSummarizing -> {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = colors.canvas,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    CircularProgressIndicator(
+                                        strokeWidth = 2.2.dp,
+                                        color = colors.accentInteractive,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Text(
+                                        text = summaryProgressLabel ?: "AI가 회의록을 정리하고 있어요…",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = colors.inkPrimary
+                                    )
+                                }
+                            }
+                        }
+                        !summaryText.isNullOrBlank() -> {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = colors.canvas,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        text = summaryText,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontSize = 14.sp,
+                                        lineHeight = 21.sp,
+                                        color = colors.inkPrimary
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (suggestedTitle != null) {
+                                            ApplePressSurface(onClick = { onApplySuggestedTitle(suggestedTitle) }) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(999.dp),
+                                                    color = colors.accentInteractiveSoft
+                                                ) {
+                                                    Text(
+                                                        text = "추천 제목 적용",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = colors.accentInteractive,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        ApplePressSurface(onClick = { onCopySummary(summaryText) }) {
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = colors.surfaceSecondary
+                                            ) {
+                                                Text(
+                                                    text = "요약 복사",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = colors.inkPrimary,
+                                                    fontWeight = FontWeight.Medium,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                                )
+                                            }
+                                        }
+                                        ApplePressSurface(onClick = onSummarize) {
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = colors.surfaceSecondary
+                                            ) {
+                                                Text(
+                                                    text = "다시 정리",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = colors.inkSecondary,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        else -> {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = colors.canvas,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(16.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Text(
+                                        text = if (isLlmInstalled) {
+                                            "60분 장문 회의도 구간별 자동 분석으로 누락 없이 핵심 요약·결정사항·할 일을 정리합니다."
+                                        } else {
+                                            "먼저 우측 상단 [설정 → AI 회의록 정리 모델]에서 Kanana-nano 2.1B(약 1.30 GB)를 내려받아 주세요."
+                                        },
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontSize = 13.5.sp,
+                                        color = colors.inkSecondary
+                                    )
+                                    ApplePressSurface(
+                                        onClick = onSummarize,
+                                        pressedScale = 0.96f,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(42.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(if (isLlmInstalled) colors.accentInteractive else colors.surfaceSecondary)
+                                    ) {
+                                        Text(
+                                            text = "AI 회의록 정리",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (isLlmInstalled) Color.White else colors.inkSecondary,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
             // Timestamped transcript header
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -793,17 +977,44 @@ fun NoteDetailSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (isTranscribing) "오프라인 AI 받아쓰는 중…" else "타임스탬프 메모",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (isTranscribing) colors.accentInteractive else colors.inkSecondary
+                    text = when {
+                        isTranscribing -> "받아쓰는 중…"
+                        isDiarizing -> "화자 분리 중…"
+                        else -> "타임스탬프 (${segments.size})"
+                    },
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    color = if (isTranscribing || isDiarizing) colors.accentInteractive else colors.inkSecondary
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ApplePressSurface(onClick = { if (!isDiarizing && !isTranscribing) onDiarize() }) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.surfaceSecondary)
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (isDiarizing) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 1.8.dp,
+                                    color = colors.accentInteractive,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                            }
+                            Text(
+                                text = if (isDiarizing) "분리 중" else "화자 분리",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.inkPrimary
+                            )
+                        }
+                    }
                     ApplePressSurface(onClick = { if (!isTranscribing) onRetranscribe() }) {
                         Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(colors.surfaceSecondary)
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -811,13 +1022,13 @@ fun NoteDetailSheet(
                                 CircularProgressIndicator(
                                     strokeWidth = 1.8.dp,
                                     color = colors.accentInteractive,
-                                    modifier = Modifier.size(12.dp)
+                                    modifier = Modifier.size(11.dp)
                                 )
                             } else {
-                                Icon(Icons.Rounded.AutoAwesome, null, tint = colors.accentInteractive, modifier = Modifier.size(13.dp))
+                                Icon(Icons.Rounded.AutoAwesome, null, tint = colors.accentInteractive, modifier = Modifier.size(12.dp))
                             }
                             Text(
-                                text = if (isTranscribing) "변환 중" else "AI 받아쓰기",
+                                text = if (isTranscribing) "변환 중" else "재변환",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = colors.inkPrimary
                             )
@@ -828,12 +1039,12 @@ fun NoteDetailSheet(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(999.dp))
                                 .background(colors.accentInteractiveSoft)
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
                             horizontalArrangement = Arrangement.spacedBy(3.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Rounded.Add, null, tint = colors.accentInteractive, modifier = Modifier.size(14.dp))
-                            Text("구간 메모", style = MaterialTheme.typography.labelMedium, color = colors.accentInteractive)
+                            Icon(Icons.Rounded.Add, null, tint = colors.accentInteractive, modifier = Modifier.size(13.dp))
+                            Text("메모", style = MaterialTheme.typography.labelMedium, color = colors.accentInteractive)
                         }
                     }
                 }
@@ -910,6 +1121,7 @@ fun NoteDetailSheet(
                         }
                     }
                 }
+            }
             }
 
             // Bottom Copy / Share / Delete bar

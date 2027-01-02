@@ -10,17 +10,20 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.malnote.app.BuildConfig
 import com.malnote.app.audio.AndroidAudioSessionController
-import com.malnote.app.audio.AsrModelPackManager
 import com.malnote.app.audio.AudioImportHelper
 import com.malnote.app.audio.TinyAsrEngine
 import com.malnote.app.data.AndroidPlaceResolver
 import com.malnote.app.data.AppUpdater
+import com.malnote.app.data.NoteSummaryStore
 import com.malnote.app.data.ReleaseInfo
 import com.malnote.app.data.ResolvedPlace
 import com.malnote.app.data.SqliteNoteSearchRepository
-import com.malnote.app.domain.AsrModelMode
 import com.malnote.app.domain.AudioSessionState
+import com.malnote.app.domain.MeetingSummaryEngine
+import com.malnote.app.domain.SpeakerAttributionEngine
 import com.malnote.app.domain.SpeakerCountHint
+import com.malnote.app.llm.LlmPackManager
+import com.malnote.app.llm.LocalLlmBridge
 import com.malnote.app.domain.DownloadProgressSnapshot
 import com.malnote.app.domain.MalNoteTab
 import com.malnote.app.domain.NoteExportFormatter
@@ -86,10 +89,37 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     val audioController = AndroidAudioSessionController(appContext)
     private val placeResolver = AndroidPlaceResolver(appContext) { repository.getPlaceAliasesSnapshot() }
     private val asrEngine = TinyAsrEngine(appContext)
-    private val packManager = AsrModelPackManager(appContext)
+    private val llmPackManager = LlmPackManager(appContext)
+    private val summaryStore = NoteSummaryStore(appContext)
 
     private val _transcribingNoteIds = MutableStateFlow<Set<Long>>(emptySet())
     val transcribingNoteIds: StateFlow<Set<Long>> = _transcribingNoteIds.asStateFlow()
+
+    private val _diarizingNoteIds = MutableStateFlow<Set<Long>>(emptySet())
+    val diarizingNoteIds: StateFlow<Set<Long>> = _diarizingNoteIds.asStateFlow()
+
+    private val _summarizingNoteIds = MutableStateFlow<Set<Long>>(emptySet())
+    val summarizingNoteIds: StateFlow<Set<Long>> = _summarizingNoteIds.asStateFlow()
+
+    private val _summaryProgressLabel = MutableStateFlow<String?>(null)
+    val summaryProgressLabel: StateFlow<String?> = _summaryProgressLabel.asStateFlow()
+
+    private val _activeNoteSummary = MutableStateFlow<String?>(null)
+    val activeNoteSummary: StateFlow<String?> = _activeNoteSummary.asStateFlow()
+
+    private val _liveCaptionText = MutableStateFlow("")
+    val liveCaptionText: StateFlow<String> = _liveCaptionText.asStateFlow()
+
+    private val _liveCommittedCount = MutableStateFlow(0)
+    val liveCommittedCount: StateFlow<Int> = _liveCommittedCount.asStateFlow()
+
+    private var liveCollectorJob: Job? = null
+    private val liveCommittedSegments = mutableListOf<TranscriptSegment>()
+    private var livePendingSamples = ArrayList<Float>(16_000 * 24)
+    private var liveCommittedSamples: Long = 0L
+    private var livePreviewSamplesCount: Int = 0
+    private var livePreviewBusy: Boolean = false
+    private val liveBufferLock = Any()
 
     private val _selectedTab = MutableStateFlow(MalNoteTab.NOTES)
     val selectedTab: StateFlow<MalNoteTab> = _selectedTab.asStateFlow()
@@ -156,39 +186,17 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     )
     val themePreference: StateFlow<ThemePreference> = _themePreference.asStateFlow()
 
-    private val _asrMode = MutableStateFlow(
-        runCatching {
-            val raw = prefs.getString("asr_mode", AsrModelMode.FAST_SENSEVOICE.name)
-                ?: AsrModelMode.FAST_SENSEVOICE.name
-            val saved = when (raw) {
-                "HIGH_PRECISION_WHISPER", "COHERE_NANO", "QWEN3_ASR" -> AsrModelMode.FAST_SENSEVOICE
-                else -> AsrModelMode.valueOf(raw)
-            }
-            if (saved != AsrModelMode.FAST_SENSEVOICE && !packManager.isInstalled(saved)) {
-                AsrModelMode.FAST_SENSEVOICE
-            } else {
-                saved
-            }
-        }.getOrDefault(AsrModelMode.FAST_SENSEVOICE)
-    )
-    val asrMode: StateFlow<AsrModelMode> = _asrMode.asStateFlow()
-
-    private fun initialPackState(mode: AsrModelMode): ModelPackUiState =
-        if (packManager.isInstalled(mode)) {
-            ModelPackUiState.Installed(packManager.installedBytes(mode))
+    private fun initialLlmPackState(): ModelPackUiState =
+        if (llmPackManager.isInstalled()) {
+            ModelPackUiState.Installed(llmPackManager.installedBytes())
         } else {
             ModelPackUiState.NotInstalled
         }
 
-    private val _kananaPackState = MutableStateFlow(initialPackState(AsrModelMode.KANANA_2))
-    val kananaPackState: StateFlow<ModelPackUiState> = _kananaPackState.asStateFlow()
+    private val _llmPackState = MutableStateFlow(initialLlmPackState())
+    val llmPackState: StateFlow<ModelPackUiState> = _llmPackState.asStateFlow()
 
-    private val packDownloadJobs = mutableMapOf<AsrModelMode, Job>()
-
-    private fun packStateFlow(mode: AsrModelMode): MutableStateFlow<ModelPackUiState>? = when (mode) {
-        AsrModelMode.KANANA_2 -> _kananaPackState
-        AsrModelMode.FAST_SENSEVOICE -> null
-    }
+    private var llmDownloadJob: Job? = null
 
     private val _diarizationEnabled = MutableStateFlow(prefs.getBoolean("diarization_enabled", true))
     val diarizationEnabled: StateFlow<Boolean> = _diarizationEnabled.asStateFlow()
@@ -210,7 +218,6 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     private var downloadJob: Job? = null
 
     init {
-        asrEngine.setMode(_asrMode.value)
         asrEngine.setDiarizationEnabled(_diarizationEnabled.value)
         asrEngine.setSpeakerCountHint(_speakerCountHint.value)
         refreshAudioStorageBytes()
@@ -229,69 +236,45 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
         prefs.edit().putString("speaker_count_hint", hint.name).apply()
     }
 
-    fun selectAsrMode(mode: AsrModelMode) {
-        if (mode != AsrModelMode.FAST_SENSEVOICE && !packManager.isInstalled(mode)) {
-            val display = packManager.specFor(mode)?.displayName ?: mode.label
-            _toastMessage.value = "먼저 $display 팩을 내려받아 주세요."
-            return
-        }
-        _asrMode.value = mode
-        asrEngine.setMode(mode)
-        prefs.edit().putString("asr_mode", mode.name).apply()
-        _toastMessage.value = when (mode) {
-            AsrModelMode.FAST_SENSEVOICE -> "기본 SenseVoice 고속 모드로 전환했어요."
-            AsrModelMode.KANANA_2 -> "카카오 Kanana 2.0 한국어 고정밀 모드를 켰어요."
-        }
-    }
-
-    fun startPackDownload(mode: AsrModelMode) {
-        val stateFlow = packStateFlow(mode) ?: return
-        val spec = packManager.specFor(mode) ?: return
-        if (stateFlow.value is ModelPackUiState.Downloading) return
-        stateFlow.value = ModelPackUiState.Downloading(
-            DownloadProgressSnapshot(totalBytes = spec.totalBytes)
+    fun startLlmPackDownload() {
+        if (_llmPackState.value is ModelPackUiState.Downloading) return
+        _llmPackState.value = ModelPackUiState.Downloading(
+            DownloadProgressSnapshot(totalBytes = LlmPackManager.TOTAL_EXPECTED_BYTES)
         )
         val job = viewModelScope.launch {
             try {
-                val res = packManager.downloadPack(mode) { snapshot ->
-                    stateFlow.value = ModelPackUiState.Downloading(snapshot)
+                val res = llmPackManager.downloadPack { snapshot ->
+                    _llmPackState.value = ModelPackUiState.Downloading(snapshot)
                 }
                 res.onSuccess {
-                    val size = packManager.installedBytes(mode)
-                    stateFlow.value = ModelPackUiState.Installed(size)
-                    selectAsrMode(mode)
+                    _llmPackState.value = ModelPackUiState.Installed(llmPackManager.installedBytes())
+                    _toastMessage.value = "Kanana-nano 2.1B 회의록 정리 모델을 설치했어요."
                 }.onFailure { err ->
-                    stateFlow.value = ModelPackUiState.Error(
-                        err.message ?: "${spec.displayName} 다운로드에 실패했어요."
+                    _llmPackState.value = ModelPackUiState.Error(
+                        err.message ?: "AI 정리 모델 다운로드에 실패했어요."
                     )
                 }
             } catch (ce: CancellationException) {
-                stateFlow.value = initialPackState(mode)
+                _llmPackState.value = initialLlmPackState()
                 throw ce
             } finally {
-                packDownloadJobs.remove(mode)
+                llmDownloadJob = null
             }
         }
-        packDownloadJobs[mode] = job
+        llmDownloadJob = job
     }
 
-    fun cancelPackDownload(mode: AsrModelMode) {
-        packDownloadJobs[mode]?.cancel()
+    fun cancelLlmPackDownload() {
+        llmDownloadJob?.cancel()
     }
 
-    fun deletePack(mode: AsrModelMode) {
-        val stateFlow = packStateFlow(mode) ?: return
-        val spec = packManager.specFor(mode) ?: return
-        packDownloadJobs.remove(mode)?.cancel()
-        packManager.deletePack(mode)
-        stateFlow.value = ModelPackUiState.NotInstalled
-        if (_asrMode.value == mode) {
-            _asrMode.value = AsrModelMode.FAST_SENSEVOICE
-            asrEngine.setMode(AsrModelMode.FAST_SENSEVOICE)
-            asrEngine.release()
-            prefs.edit().putString("asr_mode", AsrModelMode.FAST_SENSEVOICE.name).apply()
-        }
-        _toastMessage.value = "${spec.displayName} 팩을 삭제했어요."
+    fun deleteLlmPack() {
+        llmDownloadJob?.cancel()
+        llmDownloadJob = null
+        LocalLlmBridge.release()
+        llmPackManager.deletePack()
+        _llmPackState.value = ModelPackUiState.NotInstalled
+        _toastMessage.value = "AI 회의록 정리 모델을 삭제했어요."
     }
 
     fun setThemePreference(pref: ThemePreference) {
@@ -401,21 +384,100 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
 
     fun openNoteDetail(noteId: Long) {
         _activeDetailNoteId.value = noteId
+        _activeNoteSummary.value = summaryStore.getSummary(noteId)
     }
 
     fun closeNoteDetail() {
         _activeDetailNoteId.value = null
+        _activeNoteSummary.value = null
     }
 
     fun startRecordingSession() {
         viewModelScope.launch {
+            resetLiveTranscriptionState()
             _recordingPlace.value = ResolvedPlace("위치 확인 중…", null, null)
             launch {
                 _recordingPlace.value = placeResolver.resolveCurrentLocation()
             }
             val result = audioController.startRecording()
-            result.onFailure { err ->
+            result.onSuccess {
+                startLiveCaptionCollector()
+            }.onFailure { err ->
                 _toastMessage.value = err.message ?: "마이크 권한을 확인해 주세요."
+            }
+        }
+    }
+
+    private fun resetLiveTranscriptionState() {
+        liveCollectorJob?.cancel()
+        liveCollectorJob = null
+        synchronized(liveBufferLock) {
+            livePendingSamples.clear()
+            liveCommittedSegments.clear()
+            liveCommittedSamples = 0L
+            livePreviewSamplesCount = 0
+            livePreviewBusy = false
+        }
+        _liveCaptionText.value = ""
+        _liveCommittedCount.value = 0
+    }
+
+    private fun startLiveCaptionCollector() {
+        liveCollectorJob?.cancel()
+        liveCollectorJob = viewModelScope.launch {
+            val sr = 16_000
+            val commitThreshold = sr * 20       // Commit finalized SenseVoice chunk every ~20s
+            val previewInterval = (sr * 3.5).toInt() // Refresh live caption every ~3.5s
+            audioController.pcmChunks.collect { chunk ->
+                var sliceToCommit: FloatArray? = null
+                var commitOffsetMs = 0L
+                var sliceToPreview: FloatArray? = null
+
+                synchronized(liveBufferLock) {
+                    for (s in chunk) livePendingSamples.add(s)
+                    livePreviewSamplesCount += chunk.size
+
+                    if (livePendingSamples.size >= commitThreshold) {
+                        sliceToCommit = livePendingSamples.toFloatArray()
+                        commitOffsetMs = (liveCommittedSamples * 1000L) / sr
+                        liveCommittedSamples += livePendingSamples.size
+                        livePendingSamples.clear()
+                        livePreviewSamplesCount = 0
+                    } else if (!livePreviewBusy && livePreviewSamplesCount >= previewInterval && livePendingSamples.size >= sr) {
+                        val take = minOf(livePendingSamples.size, sr * 8)
+                        val startIdx = livePendingSamples.size - take
+                        sliceToPreview = FloatArray(take) { i -> livePendingSamples[startIdx + i] }
+                        livePreviewSamplesCount = 0
+                        livePreviewBusy = true
+                    }
+                }
+
+                sliceToCommit?.let { pcm ->
+                    val segs = runCatching { asrEngine.transcribePcmSlice(pcm, commitOffsetMs) }
+                        .getOrDefault(emptyList())
+                    if (segs.isNotEmpty()) {
+                        synchronized(liveBufferLock) {
+                            liveCommittedSegments.addAll(segs)
+                            _liveCommittedCount.value = liveCommittedSegments.size
+                        }
+                        _liveCaptionText.value = segs.last().text
+                    }
+                }
+
+                sliceToPreview?.let { pcm ->
+                    launch {
+                        try {
+                            val segs = runCatching { asrEngine.transcribePcmSlice(pcm, 0L) }
+                                .getOrDefault(emptyList())
+                            val preview = segs.joinToString(" ") { it.text }.trim()
+                            if (preview.isNotEmpty()) {
+                                _liveCaptionText.value = preview
+                            }
+                        } finally {
+                            synchronized(liveBufferLock) { livePreviewBusy = false }
+                        }
+                    }
+                }
             }
         }
     }
@@ -424,6 +486,7 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     fun resumeRecording() = audioController.resumeRecording()
 
     fun discardRecording() {
+        resetLiveTranscriptionState()
         audioController.discardRecording()
         _toastMessage.value = "녹음을 취소했어요."
     }
@@ -431,6 +494,24 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
     fun stopAndSaveRecording() {
         viewModelScope.launch {
             val result = audioController.stopRecording()
+            liveCollectorJob?.cancel()
+            liveCollectorJob = null
+
+            val committedSnapshot: List<TranscriptSegment>
+            val tailPcm: FloatArray
+            val tailOffsetMs: Long
+            synchronized(liveBufferLock) {
+                committedSnapshot = liveCommittedSegments.toList()
+                tailPcm = livePendingSamples.toFloatArray()
+                tailOffsetMs = (liveCommittedSamples * 1000L) / 16_000L
+                livePendingSamples.clear()
+                liveCommittedSegments.clear()
+                liveCommittedSamples = 0L
+                livePreviewSamplesCount = 0
+            }
+            _liveCaptionText.value = ""
+            _liveCommittedCount.value = 0
+
             result.onSuccess { (audioPath, durationMs) ->
                 if (durationMs < 400L) {
                     runCatching { File(audioPath).delete() }
@@ -445,7 +526,11 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
                 }
                 val titleFormatter = DateTimeFormatter.ofPattern("M월 d일 HH:mm 메모", Locale.KOREA)
                 val title = localDateTime.format(titleFormatter)
-                val placeholderText = "오프라인 AI가 받아쓰는 중… (${TimestampFormatter.formatMs(durationMs)})"
+                val placeholderText = if (committedSnapshot.isNotEmpty()) {
+                    "마지막 구간 정리 중… (${TimestampFormatter.formatMs(durationMs)})"
+                } else {
+                    "오프라인 AI가 받아쓰는 중… (${TimestampFormatter.formatMs(durationMs)})"
+                }
                 val savedId = repository.saveNote(
                     note = VoiceNote(
                         title = title,
@@ -459,22 +544,140 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
                         transcriptText = placeholderText,
                         source = NoteSource.RECORDED
                     ),
-                    segments = listOf(
-                        TranscriptSegment(
-                            startMs = 0L,
-                            endMs = durationMs,
-                            text = placeholderText
-                        )
+                    segments = if (committedSnapshot.isNotEmpty()) committedSnapshot else listOf(
+                        TranscriptSegment(startMs = 0L, endMs = durationMs, text = placeholderText)
                     )
                 )
-                _toastMessage.value = "저장 완료 · 오프라인 AI 받아쓰기 시작"
                 _activeDetailNoteId.value = savedId
+                _activeNoteSummary.value = null
                 refreshAudioStorageBytes()
-                transcribeNoteInternal(savedId, audioPath, title, durationMs)
+
+                if (committedSnapshot.isNotEmpty()) {
+                    // Fast path: flush ONLY the final 0..20s tail (1-3s even for a 60-minute meeting!)
+                    _transcribingNoteIds.value = _transcribingNoteIds.value + savedId
+                    launch {
+                        try {
+                            val tailSegs = if (tailPcm.size >= 4000) {
+                                runCatching { asrEngine.transcribePcmSlice(tailPcm, tailOffsetMs) }
+                                    .getOrDefault(emptyList())
+                            } else emptyList()
+                            val combined = committedSnapshot + tailSegs
+                            val fullText = combined.joinToString(" ") { it.text }.trim()
+                            val autoTitle = TranscriptSegmentBuilder.deriveAutoTitle(fullText, title)
+                            repository.replaceSegments(savedId, combined, newTitle = autoTitle)
+                            _toastMessage.value = "회의 텍스트 완성 (${combined.size}개 구간)"
+                        } finally {
+                            _transcribingNoteIds.value = _transcribingNoteIds.value - savedId
+                        }
+                    }
+                } else {
+                    _toastMessage.value = "저장 완료 · 오프라인 AI 받아쓰기 시작"
+                    transcribeNoteInternal(savedId, audioPath, title, durationMs)
+                }
             }.onFailure { err ->
                 _toastMessage.value = err.message ?: "녹음 저장에 실패했어요."
             }
         }
+    }
+
+    fun diarizeNote(note: VoiceNote) {
+        if (_diarizingNoteIds.value.contains(note.id) || _transcribingNoteIds.value.contains(note.id)) return
+        _diarizingNoteIds.value = _diarizingNoteIds.value + note.id
+        _toastMessage.value = "CAM++ 화자 분리를 시작했어요 (5분 구간 스트리밍)…"
+        viewModelScope.launch {
+            try {
+                val existingSegs = activeNoteSegments.value.filter { it.noteId == note.id || it.noteId == 0L }
+                if (existingSegs.isEmpty()) {
+                    _toastMessage.value = "먼저 받아쓰기를 완료해 주세요."
+                    return@launch
+                }
+                val turns = asrEngine.diarizeFileWindowed(note.audioPath, _speakerCountHint.value)
+                if (turns.isEmpty()) {
+                    _toastMessage.value = "화자 구간을 찾지 못했어요."
+                    return@launch
+                }
+                val attributed = SpeakerAttributionEngine.assignSpeakers(existingSegs, turns)
+                repository.replaceSegments(note.id, attributed)
+                val speakerCount = attributed.mapNotNull {
+                    SpeakerAttributionEngine.parseSpeakerPrefix(it.text).first
+                }.distinct().size
+                _toastMessage.value = "화자 분리 완료 (${speakerCount}명 구분됨)"
+            } catch (t: Throwable) {
+                _toastMessage.value = "화자 분리 실패: ${t.message ?: "다시 시도해 주세요"}"
+            } finally {
+                _diarizingNoteIds.value = _diarizingNoteIds.value - note.id
+            }
+        }
+    }
+
+    fun summarizeNote(note: VoiceNote) {
+        if (_summarizingNoteIds.value.contains(note.id)) return
+        if (!llmPackManager.isInstalled()) {
+            _toastMessage.value = "먼저 [설정 → AI 회의록 정리 모델]에서 Kanana-nano 2.1B를 받아주세요."
+            return
+        }
+        if (!LocalLlmBridge.isAvailable) {
+            _toastMessage.value = "이 기기 ABI에서는 로컬 LLM을 지원하지 않아요 (ARM64 전용)."
+            return
+        }
+        val transcript = note.transcriptText.trim()
+        if (transcript.length < 10 || transcript.startsWith("오프라인 AI가")) {
+            _toastMessage.value = "정리할 녹취 내용이 부족해요."
+            return
+        }
+        _summarizingNoteIds.value = _summarizingNoteIds.value + note.id
+        _summaryProgressLabel.value = "AI 모델 불러오는 중…"
+        viewModelScope.launch {
+            try {
+                val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    // Release SenseVoice ASR before loading 1.3 GB LLM to keep RAM comfortable
+                    asrEngine.releaseAsrOnly()
+                    LocalLlmBridge.ensureLoaded(llmPackManager.modelFile(), numThreads = 4, nCtx = 4096)
+                }
+                if (!ok) {
+                    _toastMessage.value = "AI 모델 초기화에 실패했어요."
+                    return@launch
+                }
+                val summary = MeetingSummaryEngine.summarize(
+                    transcript = transcript,
+                    onProgress = { _, _, label -> _summaryProgressLabel.value = label },
+                    generate = { prompt, maxTokens ->
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            LocalLlmBridge.generate(prompt, maxTokens)
+                        }
+                    }
+                )
+                if (summary.isNotBlank()) {
+                    summaryStore.saveSummary(note.id, summary)
+                    if (_activeDetailNoteId.value == note.id) {
+                        _activeNoteSummary.value = summary
+                    }
+                    _toastMessage.value = "AI 회의록 정리를 완료했어요."
+                } else {
+                    _toastMessage.value = "요약 결과가 비어 있어요. 다시 시도해 주세요."
+                }
+            } catch (t: Throwable) {
+                _toastMessage.value = "회의록 정리 실패: ${t.message ?: "다시 시도해 주세요"}"
+            } finally {
+                // Free LLM RAM right after summarization
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    LocalLlmBridge.release()
+                }
+                _summaryProgressLabel.value = null
+                _summarizingNoteIds.value = _summarizingNoteIds.value - note.id
+            }
+        }
+    }
+
+    fun applySuggestedTitle(noteId: Long, title: String) {
+        val current = allNotes.value.firstOrNull { it.id == noteId } ?: return
+        updateNoteMeta(noteId, title.trim(), current.placeLabel)
+    }
+
+    fun copySummaryText(context: Context, summary: String) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText("말노트 회의록 요약", summary))
+        _toastMessage.value = "요약 내용을 복사했어요."
     }
 
     fun retranscribeNote(note: VoiceNote) {
@@ -620,8 +823,10 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
                 audioController.stopPlayback()
             }
             repository.deleteNote(noteId)
+            summaryStore.deleteSummary(noteId)
             if (_activeDetailNoteId.value == noteId) {
                 _activeDetailNoteId.value = null
+                _activeNoteSummary.value = null
             }
             refreshAudioStorageBytes()
             _toastMessage.value = "노트를 삭제했어요."
@@ -749,7 +954,9 @@ class MalNoteViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        liveCollectorJob?.cancel()
         audioController.release()
         asrEngine.release()
+        LocalLlmBridge.release()
     }
 }

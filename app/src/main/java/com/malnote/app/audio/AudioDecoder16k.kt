@@ -6,6 +6,8 @@ import android.media.MediaFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
 import kotlin.math.sqrt
@@ -25,6 +27,218 @@ object AudioDecoder16k {
     suspend fun decodeTo16kMonoFloat(audioPath: String): FloatArray = withContext(Dispatchers.IO) {
         val raw = decodeRaw16kMonoFloat(audioPath)
         if (raw.isEmpty()) raw else normalizeSpeechPcm(raw.copyOf())
+    }
+
+    /**
+     * Estimates how many [windowSeconds]-second chunks an audio file spans (fast heuristic for progress UI).
+     */
+    fun estimateWindowCount(audioPath: String, windowSeconds: Int): Int {
+        val file = File(audioPath)
+        if (!file.exists() || windowSeconds <= 0) return 1
+        if (isPcm16kMonoWav(file)) {
+            val dataBytes = (file.length() - 44L).coerceAtLeast(0L)
+            val totalSec = dataBytes / (TARGET_SAMPLE_RATE * 2L)
+            return ((totalSec + windowSeconds - 1) / windowSeconds).toInt().coerceAtLeast(1)
+        }
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            var durUs = 0L
+            for (i in 0 until extractor.trackCount) {
+                val f = extractor.getTrackFormat(i)
+                if ((f.getString(MediaFormat.KEY_MIME) ?: "").startsWith("audio/")) {
+                    if (f.containsKey(MediaFormat.KEY_DURATION)) durUs = f.getLong(MediaFormat.KEY_DURATION)
+                    break
+                }
+            }
+            val totalSec = (durUs / 1_000_000L).coerceAtLeast(1L)
+            ((totalSec + windowSeconds - 1) / windowSeconds).toInt().coerceAtLeast(1)
+        } catch (_: Throwable) {
+            1
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    /**
+     * OOM-free streaming audio decoder delivering DC-removed 16kHz mono float PCM chunks.
+     * - Fast path for MalNote's 16kHz mono 16-bit PCM WAV (~3 MB heap regardless of meeting length)
+     * - General streaming MediaExtractor+MediaCodec path for M4A/MP3/etc. (<= 15 MB peak heap)
+     */
+    suspend fun decodeChunked16kMonoFloat(
+        audioPath: String,
+        chunkSeconds: Int = 25,
+        onChunk: suspend (chunkIndex: Int, offsetMs: Long, samples16k: FloatArray) -> Unit
+    ) = withContext(Dispatchers.IO) {
+        val file = File(audioPath)
+        require(file.exists() && file.length() > 0L) { "음성 파일을 찾을 수 없어요: $audioPath" }
+        val chunkSamples = (chunkSeconds.coerceAtLeast(1)) * TARGET_SAMPLE_RATE
+
+        if (isPcm16kMonoWav(file)) {
+            streamWav16kMono(file, chunkSamples, onChunk)
+            return@withContext
+        }
+
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        try {
+            extractor.setDataSource(file.absolutePath)
+            var audioTrackIndex = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val f = extractor.getTrackFormat(i)
+                val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) {
+                    audioTrackIndex = i
+                    format = f
+                    break
+                }
+            }
+            require(audioTrackIndex >= 0 && format != null) { "오디오 트랙을 찾을 수 없어요." }
+
+            val mime = format.getString(MediaFormat.KEY_MIME)!!
+            extractor.selectTrack(audioTrackIndex)
+            var sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+
+            codec = MediaCodec.createDecoderByType(mime).apply {
+                configure(format, null, null, 0)
+                start()
+            }
+
+            var pending = FloatArray(chunkSamples)
+            var pendingLen = 0
+            var emittedSamples = 0L
+            var chunkIndex = 0
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+
+            while (!outputDone) {
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(10_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val size = extractor.readSampleData(inBuf, 0)
+                            if (size < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
+                when {
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val outFmt = codec.outputFormat
+                        if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        }
+                        if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            channels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        }
+                    }
+                    outIdx >= 0 -> {
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                            val ch = channels.coerceAtLeast(1)
+                            val frameCount = shortBuf.remaining() / ch
+                            if (frameCount > 0) {
+                                val mono = FloatArray(frameCount)
+                                for (i in 0 until frameCount) {
+                                    var sum = 0f
+                                    for (c in 0 until ch) sum += shortBuf.get(i * ch + c) / 32768f
+                                    mono[i] = (sum / ch).coerceIn(-1f, 1f)
+                                }
+                                val resampled = if (sampleRate == TARGET_SAMPLE_RATE) mono
+                                else resampleWindowed(mono, sampleRate, TARGET_SAMPLE_RATE)
+
+                                var srcPos = 0
+                                while (srcPos < resampled.size) {
+                                    val copy = minOf(resampled.size - srcPos, pending.size - pendingLen)
+                                    System.arraycopy(resampled, srcPos, pending, pendingLen, copy)
+                                    pendingLen += copy
+                                    srcPos += copy
+                                    if (pendingLen == pending.size) {
+                                        val offsetMs = (emittedSamples * 1000L) / TARGET_SAMPLE_RATE
+                                        val ready = removeDcOffset(pending.copyOf())
+                                        onChunk(chunkIndex++, offsetMs, ready)
+                                        emittedSamples += pendingLen
+                                        pendingLen = 0
+                                    }
+                                }
+                            }
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputDone = true
+                        }
+                    }
+                }
+            }
+            if (pendingLen > 0) {
+                val offsetMs = (emittedSamples * 1000L) / TARGET_SAMPLE_RATE
+                val tail = removeDcOffset(pending.copyOf(pendingLen))
+                onChunk(chunkIndex, offsetMs, tail)
+            }
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun isPcm16kMonoWav(file: File): Boolean {
+        if (file.length() < 44L || !file.name.lowercase().endsWith(".wav")) return false
+        return runCatching {
+            RandomAccessFile(file, "r").use { raf ->
+                val hdr = ByteArray(44)
+                raf.readFully(hdr)
+                val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
+                val riff = String(hdr, 0, 4, Charsets.US_ASCII)
+                val wave = String(hdr, 8, 4, Charsets.US_ASCII)
+                val audioFormat = bb.getShort(20).toInt()
+                val numChannels = bb.getShort(22).toInt()
+                val sampleRate = bb.getInt(24)
+                val bitsPerSample = bb.getShort(34).toInt()
+                riff == "RIFF" && wave == "WAVE" && audioFormat == 1 &&
+                    numChannels == 1 && sampleRate == TARGET_SAMPLE_RATE && bitsPerSample == 16
+            }
+        }.getOrDefault(false)
+    }
+
+    private suspend fun streamWav16kMono(
+        file: File,
+        chunkSamples: Int,
+        onChunk: suspend (chunkIndex: Int, offsetMs: Long, samples16k: FloatArray) -> Unit
+    ) {
+        val byteBuf = ByteArray(chunkSamples * 2)
+        var chunkIndex = 0
+        var totalSamples = 0L
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(44L)
+            while (true) {
+                val read = raf.read(byteBuf)
+                if (read <= 1) break
+                val sampleCount = read / 2
+                val samples = FloatArray(sampleCount)
+                val bb = ByteBuffer.wrap(byteBuf, 0, sampleCount * 2).order(ByteOrder.LITTLE_ENDIAN)
+                for (i in 0 until sampleCount) {
+                    samples[i] = (bb.getShort() / 32768f).coerceIn(-1f, 1f)
+                }
+                val offsetMs = (totalSamples * 1000L) / TARGET_SAMPLE_RATE
+                onChunk(chunkIndex++, offsetMs, removeDcOffset(samples))
+                totalSamples += sampleCount
+            }
+        }
     }
 
     /**

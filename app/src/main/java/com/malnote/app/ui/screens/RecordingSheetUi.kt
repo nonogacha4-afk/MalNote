@@ -56,6 +56,8 @@ fun LiveRecordingSheet(
     waveform: List<Float>,
     placeLabel: String,
     hasMicPermission: Boolean,
+    liveCaptionText: String = "",
+    liveCommittedCount: Int = 0,
     onRequestPermissionsAndStart: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
@@ -189,8 +191,50 @@ fun LiveRecordingSheet(
                 )
             }
 
+            // Real-time live caption preview card during active recording
+            if (active) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = colors.canvas,
+                    border = BorderStroke(1.dp, colors.hairline.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "실시간 자막",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.accentInteractive,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (liveCommittedCount > 0) {
+                                Text(
+                                    text = "${liveCommittedCount}구간 기록됨",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                    color = colors.inkTertiary
+                                )
+                            }
+                        }
+                        Text(
+                            text = liveCaptionText.ifBlank { "말씀하시면 3~4초 간격으로 실시간 미리보기가 표시됩니다…" },
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontSize = 13.5.sp,
+                            maxLines = 3,
+                            color = if (liveCaptionText.isBlank()) colors.inkTertiary else colors.inkPrimary
+                        )
+                    }
+                }
+            }
+
             Text(
-                text = if (active) "화면을 꺼도 안전하게 M4A로 연속 녹음됩니다" else "버튼을 누르면 즉시 오프라인 녹음이 시작됩니다",
+                text = if (active) "크래시 안전 WAV 저장 · 종료 즉시 1~3초 완성" else "버튼을 누르면 즉시 오프라인 녹음이 시작됩니다",
                 style = MaterialTheme.typography.labelMedium,
                 color = colors.inkSecondary
             )

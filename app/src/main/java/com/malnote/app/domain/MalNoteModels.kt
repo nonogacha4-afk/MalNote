@@ -99,11 +99,6 @@ enum class ThemePreference(val label: String) {
     DARK("다크")
 }
 
-enum class AsrModelMode(val label: String) {
-    FAST_SENSEVOICE("SenseVoice"),
-    KANANA_2("Kanana 2.0")
-}
-
 enum class SpeakerCountHint(val label: String, val numClusters: Int) {
     AUTO("자동", -1),
     TWO("2명", 2),

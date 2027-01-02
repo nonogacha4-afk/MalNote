@@ -1,9 +1,14 @@
 package com.malnote.app.audio
 
+import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
 import android.media.MediaPlayer
 import android.media.MediaRecorder
-import android.os.Build
 import android.os.SystemClock
 import com.malnote.app.domain.AudioSessionController
 import com.malnote.app.domain.AudioSessionPhase
@@ -12,18 +17,35 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.abs
 import kotlin.math.sqrt
 
+/**
+ * Crash-safe 16kHz mono PCM WAV recorder built on `AudioRecord`:
+ * - Periodically patches the 44-byte RIFF/data header every ~4s so a crash at minute 55
+ *   still leaves a valid, playable recording.
+ * - Emits ~0.5s float PCM chunks on [pcmChunks] for real-time captions & progressive SenseVoice ASR.
+ * - Requests AudioFocus and auto-pauses cleanly on incoming calls / focus loss.
+ */
 class AndroidAudioSessionController(context: Context) : AudioSessionController {
 
     private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val _state = MutableStateFlow(AudioSessionState())
@@ -41,30 +63,72 @@ class AndroidAudioSessionController(context: Context) : AudioSessionController {
     private val _isPlaybackPaused = MutableStateFlow(false)
     val isPlaybackPaused: StateFlow<Boolean> = _isPlaybackPaused.asStateFlow()
 
-    private var recorder: MediaRecorder? = null
+    private val _pcmChunks = MutableSharedFlow<FloatArray>(
+        replay = 0,
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val pcmChunks: SharedFlow<FloatArray> = _pcmChunks.asSharedFlow()
+
+    @Volatile
+    private var isRecordingLoopActive = false
+
+    @Volatile
+    private var isPausedFlag = false
+
+    private var audioRecord: AudioRecord? = null
     private var recordingFile: File? = null
+    private var recordJob: Job? = null
+    private var meterJob: Job? = null
     private var segmentStartMs: Long = 0L
     private var accumulatedMs: Long = 0L
-    private var meterJob: Job? = null
+
+    @Volatile
+    private var latestRmsAmp: Float = 0f
+
+    private var focusRequest: AudioFocusRequest? = null
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            if (_state.value.phase == AudioSessionPhase.RECORDING && _state.value.activeNoteId == null) {
+                pauseRecording()
+            }
+        }
+    }
 
     private var player: MediaPlayer? = null
     private var playbackJob: Job? = null
 
+    @SuppressLint("MissingPermission")
     override suspend fun startRecording(): Result<String> {
         return runCatching {
             stopPlayback()
-            releaseRecorder()
+            stopAndReleaseRecorderSync()
+
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            )
+            require(minBuf > 0) { "마이크 버퍼를 초기화할 수 없어요." }
+            val bufferBytes = maxOf(minBuf * 4, SAMPLE_RATE * 2) // >= 1s buffer
+
+            val ar = createAudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, bufferBytes)
+                ?: createAudioRecord(MediaRecorder.AudioSource.MIC, bufferBytes)
+                ?: error("마이크를 초기화하지 못했어요")
 
             val dir = File(appContext.filesDir, "recordings").apply { mkdirs() }
-            val outFile = File(dir, "malnote_${System.currentTimeMillis()}.m4a")
-            val mr = createConfiguredRecorder(outFile, MediaRecorder.AudioSource.VOICE_RECOGNITION)
-                ?: createConfiguredRecorder(outFile, MediaRecorder.AudioSource.MIC)
-                ?: error("마이크를 초기화하지 못했어요")
-            mr.start()
-            recorder = mr
+            val outFile = File(dir, "malnote_${System.currentTimeMillis()}.wav")
+            writeWavHeader(outFile, 0L)
+
+            requestAudioFocus()
+            ar.startRecording()
+            audioRecord = ar
             recordingFile = outFile
             accumulatedMs = 0L
             segmentStartMs = SystemClock.elapsedRealtime()
+            latestRmsAmp = 0f
+            isPausedFlag = false
+            isRecordingLoopActive = true
             _amplitude.value = 0f
             _waveformHistory.value = List(WAVEFORM_BARS) { 0.08f }
 
@@ -74,11 +138,13 @@ class AndroidAudioSessionController(context: Context) : AudioSessionController {
                 elapsedMs = 0L,
                 activeAudioPath = outFile.absolutePath
             )
+            startRecordingIoLoop(ar, outFile)
             startMeterLoop()
             outFile.absolutePath
         }.onFailure { err ->
+            abandonAudioFocus()
             RecordingForegroundService.stop(appContext)
-            releaseRecorder()
+            releaseAudioRecordOnly()
             _state.value = AudioSessionState(
                 phase = AudioSessionPhase.ERROR,
                 errorMessage = "마이크를 시작하지 못했어요: ${err.message ?: "권한을 확인해 주세요"}"
@@ -86,34 +152,96 @@ class AndroidAudioSessionController(context: Context) : AudioSessionController {
         }
     }
 
-    private fun createConfiguredRecorder(outFile: File, audioSource: Int): MediaRecorder? {
-        val mr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            MediaRecorder(appContext)
-        } else {
-            @Suppress("DEPRECATION")
-            MediaRecorder()
-        }
+    @SuppressLint("MissingPermission")
+    private fun createAudioRecord(source: Int, bufferBytes: Int): AudioRecord? {
         return runCatching {
-            mr.apply {
-                setAudioSource(audioSource)
-                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                setAudioSamplingRate(16_000)
-                setAudioEncodingBitRate(48_000)
-                setOutputFile(outFile.absolutePath)
-                prepare()
+            val ar = AudioRecord(
+                source,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufferBytes
+            )
+            if (ar.state == AudioRecord.STATE_INITIALIZED) {
+                ar
+            } else {
+                ar.release()
+                null
             }
-        }.onFailure {
-            runCatching { mr.release() }
         }.getOrNull()
     }
 
+    private fun startRecordingIoLoop(ar: AudioRecord, outFile: File) {
+        recordJob?.cancel()
+        recordJob = scope.launch(Dispatchers.IO) {
+            val readShorts = ShortArray(READ_SAMPLES)
+            val byteBuf = ByteBuffer.allocate(READ_SAMPLES * 2).order(ByteOrder.LITTLE_ENDIAN)
+            val emitAccum = FloatArray(EMIT_SAMPLES)
+            var emitCursor = 0
+            var totalDataBytes = 0L
+            var lastHeaderPatchBytes = 0L
+
+            var raf: RandomAccessFile? = null
+            try {
+                raf = RandomAccessFile(outFile, "rw").apply {
+                    seek(WAV_HEADER_SIZE.toLong())
+                }
+                while (isRecordingLoopActive && isActive) {
+                    if (isPausedFlag) {
+                        delay(40L)
+                        continue
+                    }
+                    val n = ar.read(readShorts, 0, readShorts.size)
+                    if (n <= 0) {
+                        delay(15L)
+                        continue
+                    }
+
+                    byteBuf.clear()
+                    var maxAbs = 0f
+                    for (i in 0 until n) {
+                        val s = readShorts[i]
+                        byteBuf.putShort(s)
+                        val f = s / 32768f
+                        val a = abs(f)
+                        if (a > maxAbs) maxAbs = a
+                        emitAccum[emitCursor++] = f
+                        if (emitCursor == emitAccum.size) {
+                            _pcmChunks.tryEmit(emitAccum.copyOf())
+                            emitCursor = 0
+                        }
+                    }
+                    latestRmsAmp = sqrt(maxAbs.coerceIn(0f, 1f)).coerceIn(0.06f, 1f)
+
+                    val bytesLen = n * 2
+                    raf.write(byteBuf.array(), 0, bytesLen)
+                    totalDataBytes += bytesLen
+
+                    if (totalDataBytes - lastHeaderPatchBytes >= HEADER_PATCH_INTERVAL_BYTES) {
+                        patchWavHeader(raf, totalDataBytes)
+                        lastHeaderPatchBytes = totalDataBytes
+                    }
+                }
+
+                // Emit any remaining tail PCM >= 0.1s
+                if (emitCursor >= SAMPLE_RATE / 10) {
+                    _pcmChunks.tryEmit(emitAccum.copyOf(emitCursor))
+                }
+                patchWavHeader(raf, totalDataBytes)
+            } finally {
+                runCatching { raf?.close() }
+            }
+        }
+    }
+
     fun pauseRecording() {
-        val mr = recorder ?: return
+        val ar = audioRecord ?: return
         if (_state.value.phase != AudioSessionPhase.RECORDING) return
         runCatching {
-            mr.pause()
+            isPausedFlag = true
+            ar.stop()
             accumulatedMs += SystemClock.elapsedRealtime() - segmentStartMs
+            latestRmsAmp = 0f
             _amplitude.value = 0f
             _state.value = _state.value.copy(
                 phase = AudioSessionPhase.PAUSED,
@@ -123,35 +251,33 @@ class AndroidAudioSessionController(context: Context) : AudioSessionController {
     }
 
     fun resumeRecording() {
-        val mr = recorder ?: return
+        val ar = audioRecord ?: return
         if (_state.value.phase != AudioSessionPhase.PAUSED) return
         runCatching {
-            mr.resume()
+            requestAudioFocus()
+            ar.startRecording()
             segmentStartMs = SystemClock.elapsedRealtime()
+            isPausedFlag = false
             _state.value = _state.value.copy(phase = AudioSessionPhase.RECORDING)
         }
     }
 
     fun discardRecording() {
-        meterJob?.cancel()
-        meterJob = null
         val pathToDelete = recordingFile?.absolutePath
-        runCatching { recorder?.stop() }
-        releaseRecorder()
-        RecordingForegroundService.stop(appContext)
-        if (pathToDelete != null) {
-            runCatching { File(pathToDelete).delete() }
+        scope.launch {
+            stopAndReleaseRecorderSync()
+            if (pathToDelete != null) {
+                withContext(Dispatchers.IO) { runCatching { File(pathToDelete).delete() } }
+            }
+            recordingFile = null
+            accumulatedMs = 0L
+            _amplitude.value = 0f
+            _waveformHistory.value = List(WAVEFORM_BARS) { 0.08f }
+            _state.value = AudioSessionState(phase = AudioSessionPhase.IDLE)
         }
-        recordingFile = null
-        accumulatedMs = 0L
-        _amplitude.value = 0f
-        _waveformHistory.value = List(WAVEFORM_BARS) { 0.08f }
-        _state.value = AudioSessionState(phase = AudioSessionPhase.IDLE)
     }
 
     override suspend fun stopRecording(): Result<Pair<String, Long>> {
-        meterJob?.cancel()
-        meterJob = null
         val file = recordingFile ?: return Result.failure(IllegalStateException("진행 중인 녹음이 없어요."))
         val finalDuration = if (_state.value.phase == AudioSessionPhase.RECORDING) {
             accumulatedMs + (SystemClock.elapsedRealtime() - segmentStartMs)
@@ -159,22 +285,63 @@ class AndroidAudioSessionController(context: Context) : AudioSessionController {
             accumulatedMs
         }.coerceAtLeast(0L)
 
-        val result = runCatching {
-            recorder?.stop()
-            Pair(file.absolutePath, finalDuration)
-        }
-        releaseRecorder()
-        RecordingForegroundService.stop(appContext)
+        stopAndReleaseRecorderSync()
         recordingFile = null
         accumulatedMs = 0L
         _amplitude.value = 0f
         _waveformHistory.value = List(WAVEFORM_BARS) { 0.08f }
         _state.value = AudioSessionState(phase = AudioSessionPhase.IDLE)
 
-        if (result.isFailure) {
+        return if (file.exists() && file.length() > WAV_HEADER_SIZE) {
+            Result.success(Pair(file.absolutePath, finalDuration))
+        } else {
             runCatching { file.delete() }
+            Result.failure(IllegalStateException("녹음된 데이터가 비어 있어요."))
         }
-        return result
+    }
+
+    private suspend fun stopAndReleaseRecorderSync() {
+        meterJob?.cancel()
+        meterJob = null
+        isRecordingLoopActive = false
+        isPausedFlag = false
+        runCatching { audioRecord?.stop() }
+        val rj = recordJob
+        recordJob = null
+        withContext(Dispatchers.IO) {
+            runCatching { rj?.join() }
+        }
+        releaseAudioRecordOnly()
+        abandonAudioFocus()
+        RecordingForegroundService.stop(appContext)
+    }
+
+    private fun releaseAudioRecordOnly() {
+        runCatching { audioRecord?.release() }
+        audioRecord = null
+    }
+
+    private fun requestAudioFocus() {
+        runCatching {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener(focusListener)
+                .build()
+            focusRequest = req
+            audioManager.requestAudioFocus(req)
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        runCatching {
+            focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        }
+        focusRequest = null
     }
 
     override suspend fun play(noteId: Long, audioPath: String, startMs: Long) {
@@ -186,11 +353,12 @@ class AndroidAudioSessionController(context: Context) : AudioSessionController {
             )
             return
         }
-        if (_state.value.phase == AudioSessionPhase.RECORDING || _state.value.phase == AudioSessionPhase.PAUSED) {
+        if (_state.value.phase == AudioSessionPhase.RECORDING ||
+            (_state.value.phase == AudioSessionPhase.PAUSED && _state.value.activeNoteId == null)
+        ) {
             return
         }
 
-        // Fast path: same active note already loaded
         if (_state.value.activeNoteId == noteId && player != null) {
             runCatching {
                 player?.seekTo(startMs.coerceAtLeast(0L).toInt())
@@ -271,12 +439,8 @@ class AndroidAudioSessionController(context: Context) : AudioSessionController {
     override suspend fun stopPlayback() {
         playbackJob?.cancel()
         playbackJob = null
-        runCatching {
-            player?.stop()
-        }
-        runCatching {
-            player?.release()
-        }
+        runCatching { player?.stop() }
+        runCatching { player?.release() }
         player = null
         _isPlaybackPaused.value = false
         _playbackDurationMs.value = 0L
@@ -286,10 +450,12 @@ class AndroidAudioSessionController(context: Context) : AudioSessionController {
     }
 
     fun release() {
+        isRecordingLoopActive = false
         meterJob?.cancel()
+        recordJob?.cancel()
         playbackJob?.cancel()
-        runCatching { recorder?.release() }
-        recorder = null
+        releaseAudioRecordOnly()
+        abandonAudioFocus()
         runCatching { player?.release() }
         player = null
         RecordingForegroundService.stop(appContext)
@@ -299,13 +465,11 @@ class AndroidAudioSessionController(context: Context) : AudioSessionController {
         meterJob?.cancel()
         meterJob = scope.launch {
             while (isActive) {
-                val phase = _state.value.phase
-                if (phase == AudioSessionPhase.RECORDING) {
-                    val rawAmp = runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0)
-                    val normalized = sqrt((rawAmp / 32767f).coerceIn(0f, 1f)).coerceIn(0.06f, 1f)
-                    _amplitude.value = normalized
+                if (_state.value.phase == AudioSessionPhase.RECORDING) {
+                    val norm = latestRmsAmp.coerceIn(0.06f, 1f)
+                    _amplitude.value = norm
                     val prev = _waveformHistory.value
-                    _waveformHistory.value = prev.drop(1) + normalized
+                    _waveformHistory.value = prev.drop(1) + norm
                     val elapsed = accumulatedMs + (SystemClock.elapsedRealtime() - segmentStartMs)
                     _state.value = _state.value.copy(elapsedMs = elapsed)
                 }
@@ -328,13 +492,46 @@ class AndroidAudioSessionController(context: Context) : AudioSessionController {
         }
     }
 
-    private fun releaseRecorder() {
-        runCatching { recorder?.reset() }
-        runCatching { recorder?.release() }
-        recorder = null
-    }
-
     companion object {
+        const val SAMPLE_RATE = 16_000
         const val WAVEFORM_BARS = 36
+        private const val WAV_HEADER_SIZE = 44
+        private const val READ_SAMPLES = 1600          // 100ms
+        private const val EMIT_SAMPLES = 8000          // 0.5s chunks for live ASR
+        private const val HEADER_PATCH_INTERVAL_BYTES = 128_000L // ~4s of 16kHz 16-bit mono
+
+        internal fun buildWavHeaderBytes(dataBytes: Long, sampleRate: Int = SAMPLE_RATE): ByteArray {
+            val byteRate = sampleRate * 2L
+            val chunkSize = 36L + dataBytes
+            return ByteBuffer.allocate(WAV_HEADER_SIZE).order(ByteOrder.LITTLE_ENDIAN).apply {
+                put("RIFF".toByteArray(Charsets.US_ASCII))
+                putInt(chunkSize.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+                put("WAVE".toByteArray(Charsets.US_ASCII))
+                put("fmt ".toByteArray(Charsets.US_ASCII))
+                putInt(16) // PCM subchunk size
+                putShort(1) // AudioFormat = PCM
+                putShort(1) // Mono
+                putInt(sampleRate)
+                putInt(byteRate.toInt())
+                putShort(2) // BlockAlign
+                putShort(16) // BitsPerSample
+                put("data".toByteArray(Charsets.US_ASCII))
+                putInt(dataBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+            }.array()
+        }
+
+        private fun writeWavHeader(file: File, dataBytes: Long) {
+            RandomAccessFile(file, "rw").use { raf ->
+                raf.seek(0L)
+                raf.write(buildWavHeaderBytes(dataBytes))
+            }
+        }
+
+        private fun patchWavHeader(raf: RandomAccessFile, dataBytes: Long) {
+            val pos = raf.filePointer
+            raf.seek(0L)
+            raf.write(buildWavHeaderBytes(dataBytes))
+            raf.seek(pos)
+        }
     }
 }

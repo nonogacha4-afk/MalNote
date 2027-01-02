@@ -76,7 +76,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.malnote.app.BuildConfig
 import com.malnote.app.data.ReleaseInfo
-import com.malnote.app.domain.AsrModelMode
 import com.malnote.app.domain.AudioSessionPhase
 import com.malnote.app.domain.SpeakerCountHint
 import com.malnote.app.domain.DownloadProgressTracker
@@ -121,10 +120,15 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
     val toastMessage by vm.toastMessage.collectAsStateWithLifecycle()
     val updateState by vm.updateState.collectAsStateWithLifecycle()
     val transcribingNoteIds by vm.transcribingNoteIds.collectAsStateWithLifecycle()
+    val diarizingNoteIds by vm.diarizingNoteIds.collectAsStateWithLifecycle()
+    val summarizingNoteIds by vm.summarizingNoteIds.collectAsStateWithLifecycle()
+    val summaryProgressLabel by vm.summaryProgressLabel.collectAsStateWithLifecycle()
+    val activeNoteSummary by vm.activeNoteSummary.collectAsStateWithLifecycle()
+    val liveCaptionText by vm.liveCaptionText.collectAsStateWithLifecycle()
+    val liveCommittedCount by vm.liveCommittedCount.collectAsStateWithLifecycle()
     val themePreference by vm.themePreference.collectAsStateWithLifecycle()
     val audioStorageBytes by vm.audioStorageBytes.collectAsStateWithLifecycle()
-    val asrMode by vm.asrMode.collectAsStateWithLifecycle()
-    val kananaPackState by vm.kananaPackState.collectAsStateWithLifecycle()
+    val llmPackState by vm.llmPackState.collectAsStateWithLifecycle()
     val diarizationEnabled by vm.diarizationEnabled.collectAsStateWithLifecycle()
     val speakerCountHint by vm.speakerCountHint.collectAsStateWithLifecycle()
 
@@ -484,6 +488,8 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
                 waveform = waveform,
                 placeLabel = recordingPlace.label,
                 hasMicPermission = hasMicPermission(),
+                liveCaptionText = liveCaptionText,
+                liveCommittedCount = liveCommittedCount,
                 onRequestPermissionsAndStart = { requestPermissionsAndRecord() },
                 onPause = vm::pauseRecording,
                 onResume = vm::resumeRecording,
@@ -514,6 +520,11 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
                     segments = activeNoteSegments,
                     audioState = audioState,
                     isTranscribing = transcribingNoteIds.contains(note.id),
+                    isDiarizing = diarizingNoteIds.contains(note.id),
+                    summaryText = activeNoteSummary,
+                    isSummarizing = summarizingNoteIds.contains(note.id),
+                    summaryProgressLabel = summaryProgressLabel,
+                    isLlmInstalled = llmPackState is ModelPackUiState.Installed,
                     playbackDurationMs = playbackDurationMs,
                     bottomInset = navPadding.calculateBottomPadding(),
                     onTogglePlay = { vm.togglePlayNote(note) },
@@ -521,6 +532,10 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
                     onSeekTo = vm::seekPlayback,
                     onSkipBy = vm::skipPlaybackBy,
                     onRetranscribe = { vm.retranscribeNote(note) },
+                    onDiarize = { vm.diarizeNote(note) },
+                    onSummarize = { vm.summarizeNote(note) },
+                    onApplySuggestedTitle = { title -> vm.applySuggestedTitle(note.id, title) },
+                    onCopySummary = { txt -> vm.copySummaryText(context, txt) },
                     onSaveMeta = { title, place -> vm.updateNoteMeta(note.id, title, place) },
                     onUpdateSegment = vm::updateSegmentText,
                     onAddMemoSegment = { startMs, text -> vm.addMemoSegment(note.id, startMs, text) },
@@ -599,12 +614,10 @@ fun MalNoteApp(vm: MalNoteViewModel = viewModel()) {
                 audioStorageBytes = audioStorageBytes,
                 themePreference = themePreference,
                 onSelectTheme = vm::setThemePreference,
-                asrMode = asrMode,
-                kananaPackState = kananaPackState,
-                onSelectAsrMode = vm::selectAsrMode,
-                onStartPackDownload = vm::startPackDownload,
-                onCancelPackDownload = vm::cancelPackDownload,
-                onDeletePack = vm::deletePack,
+                llmPackState = llmPackState,
+                onStartLlmDownload = vm::startLlmPackDownload,
+                onCancelLlmDownload = vm::cancelLlmPackDownload,
+                onDeleteLlmPack = vm::deleteLlmPack,
                 diarizationEnabled = diarizationEnabled,
                 onToggleDiarization = vm::setDiarizationEnabled,
                 speakerCountHint = speakerCountHint,
@@ -628,12 +641,10 @@ private fun MalNoteSettingsSheet(
     audioStorageBytes: Long,
     themePreference: ThemePreference,
     onSelectTheme: (ThemePreference) -> Unit,
-    asrMode: AsrModelMode,
-    kananaPackState: ModelPackUiState,
-    onSelectAsrMode: (AsrModelMode) -> Unit,
-    onStartPackDownload: (AsrModelMode) -> Unit,
-    onCancelPackDownload: (AsrModelMode) -> Unit,
-    onDeletePack: (AsrModelMode) -> Unit,
+    llmPackState: ModelPackUiState,
+    onStartLlmDownload: () -> Unit,
+    onCancelLlmDownload: () -> Unit,
+    onDeleteLlmPack: () -> Unit,
     diarizationEnabled: Boolean,
     onToggleDiarization: (Boolean) -> Unit,
     speakerCountHint: SpeakerCountHint,
@@ -774,7 +785,7 @@ private fun MalNoteSettingsSheet(
                 }
             }
 
-            // Dual ASR engine selector (bundled SenseVoice + optional Kakao Kanana 2.0 pack)
+            // Bundled fast ASR engine + CAM++ speaker diarization settings
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = colors.canvas,
@@ -784,48 +795,23 @@ private fun MalNoteSettingsSheet(
                     modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text(
-                        text = "음성인식 엔진",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.inkSecondary
-                    )
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(colors.surfaceSecondary)
-                            .padding(3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        AsrModelMode.entries.forEach { mode ->
-                            val selected = asrMode == mode
-                            ApplePressSurface(
-                                onClick = { onSelectAsrMode(mode) },
-                                pressedScale = 0.96f,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(34.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (selected) colors.surface else Color.Transparent)
-                            ) {
-                                Text(
-                                    text = mode.label,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (selected) colors.inkPrimary else colors.inkSecondary,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-                                )
-                            }
-                        }
+                        Text(
+                            text = "음성인식 엔진",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.inkSecondary
+                        )
+                        Text(
+                            text = "SenseVoice (초고속 내장)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.accentInteractive,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
-
-                    ModelPackCompactRow(
-                        title = "Kanana 2.0 (카카오 1.3B)",
-                        hint = "약 1.13 GB · 한국어 최상급 (ARM64)",
-                        state = kananaPackState,
-                        onDownload = { onStartPackDownload(AsrModelMode.KANANA_2) },
-                        onCancel = { onCancelPackDownload(AsrModelMode.KANANA_2) },
-                        onDelete = { onDeletePack(AsrModelMode.KANANA_2) }
-                    )
 
                     Row(
                         modifier = Modifier
@@ -889,6 +875,32 @@ private fun MalNoteSettingsSheet(
                             }
                         }
                     }
+                }
+            }
+
+            // Optional offline Korean LLM for 60-minute Map-Reduce meeting minutes
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = colors.canvas,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "AI 회의록 정리 모델",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.inkSecondary
+                    )
+                    ModelPackCompactRow(
+                        title = "Kanana-nano 2.1B (카카오)",
+                        hint = "약 1.30 GB · 60분 장문 회의록 요약",
+                        state = llmPackState,
+                        onDownload = onStartLlmDownload,
+                        onCancel = onCancelLlmDownload,
+                        onDelete = onDeleteLlmPack
+                    )
                 }
             }
 
